@@ -6,4 +6,6 @@
 
 统一 benchmark 工具支持校验与无损导出。本报告的默认直发使用 Mac 研究版 immediate 入口。交付分支旧统一运行器和 run_4w25.sh 的 light 策略有不同的运行合同。完整复跑需准备与报告所列对应的研究运行环境。
 
+四实例入口：`bash scripts/run_4w25.sh synthetic720 <策略> <新输出目录>`。2026-11-29 实测 bandwidth 档一轮 96 秒，三份验收文件均通过。入口步骤见[四实例 TFS 策略入口](../../docs/四实例TFS策略入口.md)。
+
 [实验报告](../../report/mooncake_syntheticp625_720_35s_4_25GBps/20261126-223923_默认直发+普通TFS/report.md)

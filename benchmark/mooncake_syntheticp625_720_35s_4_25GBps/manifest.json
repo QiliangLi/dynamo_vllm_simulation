@@ -21,7 +21,7 @@
   "allocation_scope": "frozen_server_trace",
   "portable_runner_status": "export_only",
   "runner_profile": "server_stack_v1",
-  "portable_runner_reason": "支持固定输入校验和导出。Mac 研究版两种入口的运行合同见本用例说明。",
+  "portable_runner_reason": "支持固定输入校验和导出。四实例入口 run_4w25.sh 的负载名为 synthetic720；Mac 研究版入口的运行合同见本用例说明。",
   "description": "Synthetic 第62.5%窗口，720条，暖缓存命中85.90%，35秒，6盘共享25 GB/s。",
   "execution_feedback": "first_token",
   "source_dataset": "Mooncake synthetic_trace.jsonl",
@@ -36,7 +36,7 @@
   "historical_config_sha256": "551ba530b26d0af7eac4e9339a4efb5cf72eec97dbea0ec9c06e3a4c6f3527bf",
   "files_sha256": {
     ".gitattributes": "29e19cc366d8bcce9c301c7f172d01aec074e5887df353efbb623921293cc8e1",
-    "README.md": "fae48a987c1cb841fe0143eeb6e7ad0e6b3d2efb8e3131c275806f6e2661ae7c",
+    "README.md": "20407b1136ae97f8655ba153e16d4f2491725c8bf7c1e5dc9618029dea4eb68b",
     "config.default.json": "bb7f8eb04b4ddd547c87f3792d201c38c080a7163c75692eb2e09923f33f6d09",
     "config.historical.json": "551ba530b26d0af7eac4e9339a4efb5cf72eec97dbea0ec9c06e3a4c6f3527bf",
     "config.json": "551ba530b26d0af7eac4e9339a4efb5cf72eec97dbea0ec9c06e3a4c6f3527bf",
@@ -45,5 +45,5 @@
     "requests.csv": "7fbae2efb2b2c56384d0d14f0129ad41cb5f3eeaeadea4eefc4f88570a4ebcbc",
     "trace.jsonl.gz": "967ad1fec077376b40537b51761121ce47b91bd23427691e02fbc993352cfc44"
   },
-  "four_worker_runner": false
+  "four_worker_runner": true
 }

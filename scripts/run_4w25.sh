@@ -4,7 +4,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dv="$repo/dynamo_vllm_cpu_sim"
 if [[ $# != 3 ]]; then
-    echo "Usage: bash scripts/run_4w25.sh 408|540|mooncake|agentx-narrow|agentx-flex|synthetic770|agentx-mooncake540 light|tfs|bandwidth|snapshot-light|snapshot-tfs|spread5|spread10|spread100|a_cap1 NEW_OUTPUT_DIR" >&2
+    echo "Usage: bash scripts/run_4w25.sh 408|540|mooncake|agentx-narrow|agentx-flex|synthetic770|synthetic720|agentx-mooncake540 light|tfs|bandwidth|snapshot-light|snapshot-tfs|spread5|spread10|spread100|a_cap1 NEW_OUTPUT_DIR" >&2
     exit 2
 fi
 case "$1" in
@@ -14,6 +14,7 @@ case "$1" in
     agentx-narrow) bench=agentx_narrow_358_12s_4_25GBps ;;
     agentx-flex) bench=agentx_flex_358_12s_4_25GBps ;;
     synthetic770) bench=mooncake_synthetictail_770_35s_4_25GBps ;;
+    synthetic720) bench=mooncake_syntheticp625_720_35s_4_25GBps ;;
     agentx-mooncake540) bench=agentxmooncake_coldchat_540_50s_4_25GBps ;;
     *) echo "Unknown workload: $1" >&2; exit 2 ;;
 esac
