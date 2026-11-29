@@ -156,6 +156,68 @@ class Factory(Stage0Harness):
         self.assertIn("重读分散", missing["spread5"])
 
 
+class WholeOfStage0(Stage0Harness):
+    def run_stage0(self):
+        """Call stage0() as the daemon does, finishing every replay it asks for, until phase is run."""
+        self.daemon.build_stress = lambda: (True, "STRESS_OK")
+        for _ in range(200):
+            self.daemon.stage0()
+            self.finish_all()
+            if self.daemon.state["phase"] == "run":
+                return
+        self.fail("stage 0 did not finish")
+
+    def test_the_whole_of_stage0_runs_in_order_from_the_initial_state(self):
+        """The first real run (2026-11-30) lost its factory reference: the factory step read the baseline
+        step's ``queued`` flag, found it set, queued nothing and went on. A test that starts inside a step
+        cannot see that; this one walks stage 0 the way the daemon does."""
+        self.available = True
+        tags = [(q[1], q[2]) for q in self.queued]
+        self.run_stage0()
+        queued = [(arm, tag) for _, arm, tag, _ in self.queued]
+        self.assertEqual(queued[:4], [("light", "baseline"), ("tfs", "baseline"), ("light", "baseline"), ("tfs", "baseline")])
+        self.assertEqual(len([x for x in queued if x[1] == "factory"]), len(config.FACTORY_ARMS) * config.FACTORY_RUNS * len(W))
+        # Every factory round comes after the last baseline round and before the stress rounds.
+        last_baseline = max(i for i, x in enumerate(queued) if x[1] == "baseline")
+        first_factory = min(i for i, x in enumerate(queued) if x[1] == "factory")
+        last_factory = max(i for i, x in enumerate(queued) if x[1] == "factory")
+        first_stress = min(i for i, x in enumerate(queued) if x[1] == "stress_baseline")
+        self.assertLess(last_baseline, first_factory)
+        self.assertLess(last_factory, first_stress)
+        state = self.daemon.state
+        self.assertEqual(state["factory_missing"], [])
+        for arm in config.FACTORY_ARMS:
+            for workload in W:
+                self.assertEqual(len(state["factory"][arm][workload]["ttft"]), config.FACTORY_RUNS)
+        self.assertEqual(state["gen"], dict(n=0, step="open"))
+        self.assertEqual(state["stage0"]["step"], "bounds")
+        self.assertTrue(state["noise_bands"])
+
+    def test_stage0_re_entered_returns_to_the_generation_in_progress(self):
+        """The factory reference measured late (after a false start): the search goes back to the
+        generation it was in, it does not start over."""
+        self.queued = []
+        state = self.daemon.state
+        for workload in W:
+            state["baseline"][workload] = dict(light=dict(ttft=[2.0, 2.1], makespan=[10.0, 10.2], runs=[]))
+        # The stress suite was measured in the first pass through stage 0.
+        state["stress"] = dict(built=True)
+        state["stress_asked"] = {name: core.STRESS_BASELINE_RUNS for name in config.STRESS_SPECS}
+        for name in config.STRESS_SPECS:
+            state["stress_baseline"][name] = dict(light=dict(ttft=[2.0, 2.1, 1.9], makespan=[10.0, 10.1, 9.9], runs=[]))
+        state.update(gen=dict(n=1, step="pipeline", llm=["c0002"], param=[], opened=True),
+                     candidates={"c0002": dict(id="c0002", kind="llm", status="confirm", gen=1, runs={})})
+        state["stage0"] = dict(step="factory", capabilities_checked=True, built=True, ok=True)
+        self.run_stage0()
+        self.assertEqual(self.daemon.state["phase"], "run")
+        self.assertEqual(self.daemon.state["gen"], dict(n=1, step="pipeline", llm=["c0002"], param=[], opened=True))
+        self.assertEqual(self.daemon.state["stage0"]["step"], "bounds")
+        self.assertEqual({tag for _, _, tag, _ in self.queued}, {"factory"})
+        # The new reference is in place: the noise bands now include the factory arms.
+        self.assertIn("bandwidth", self.daemon.state["factory"])
+        self.assertTrue(any("回到第 1 代" in row["text"] for row in self.daemon.state["alerts"]))
+
+
 class StressAndBounds(Stage0Harness):
     def test_the_stress_suite_gets_three_light_rounds_then_stage0_closes_with_noise_bands(self):
         calls = []

@@ -806,7 +806,10 @@ class Daemon:
                 if wsl.heavy_spread_available():
                     state["capabilities"] = sorted(set(state.get("capabilities") or []) | {"heavy_spread"})
                 self.log("capabilities", capabilities=state["capabilities"])
-            if not step.get("queued"):
+            # Each step has a flag of its own. The factory step first read the baseline step's ``queued``,
+            # found it set, queued nothing and went on: the first real run started its search with no
+            # factory reference at all (2026-11-30). The previous run lost a phase the same way.
+            if not step.get("factory_queued"):
                 for arm, spec in config.FACTORY_ARMS.items():
                     if spec.get("needs") and spec["needs"] not in self.capabilities():
                         continue
@@ -816,7 +819,7 @@ class Daemon:
                     for _ in range(config.FACTORY_RUNS):
                         for workload in config.WORKLOADS:
                             self.new_run(workload, arm, "factory", policy=policy)
-                step["queued"] = True
+                step["factory_queued"] = True
                 self.log("stage0_factory_queued", runs=config.FACTORY_RUNS)
             if self.busy():
                 return
@@ -829,6 +832,8 @@ class Daemon:
                          if len((state["factory"].get(arm, {}).get(w, {}).get("ttft") or [])) < 2]
                 if short:
                     state["factory_missing"].append(dict(arm=arm, why="这些负载上没有足够的有效轮次：%s" % "、".join(short)))
+            if not state["factory"]:
+                self.alert("出厂参考一轮都没有测成，候选将只与默认策略比较，没有「不弱于出厂」这道检查", level="error")
             step["step"] = "stress"
             return
         if step["step"] == "stress":
@@ -855,6 +860,15 @@ class Daemon:
             write_baseline_digest(self)
             write_factory_digest(self)
             (self.ws / "digest" / "params.md").write_text(params_markdown(self.capabilities()), encoding="utf-8")
+            if state.get("candidates"):
+                # Stage 0 re-entered while a generation was under way (the factory reference has to be
+                # measured before anything is promoted): go back to that generation, do not start over.
+                state.update(phase="run", resume_phase="run")
+                self.log("stage0_done", capabilities=sorted(self.capabilities()), stress_built=state["stress"].get("built", False),
+                         factory_missing=state["factory_missing"], tfs_unavailable=sorted(state.get("tfs_unavailable", {})),
+                         resumed_generation=state["gen"]["n"])
+                self.alert("出厂参考补测完成，回到第 %d 代" % state["gen"]["n"])
+                return
             state.update(phase="run", gen=dict(n=0, step="open"))
             self.log("stage0_done", capabilities=sorted(self.capabilities()), stress_built=state["stress"].get("built", False),
                      factory_missing=state["factory_missing"], tfs_unavailable=sorted(state.get("tfs_unavailable", {})))
