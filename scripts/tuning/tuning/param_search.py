@@ -118,6 +118,16 @@ def fine_values(key, policy, best):
     return sorted({round(value, 6) for value in out})
 
 
+def moves_of(policy):
+    """The registered knobs a policy sets, as {dotted key: value}."""
+    out = {}
+    for key in config.PARAMS:
+        value, found = _get(policy, key)
+        if found:
+            out[key] = value
+    return out
+
+
 def card_for(base_name, moves):
     """The card of a parameter candidate: what it moves, and the two client metrics it must improve."""
     params = {}
@@ -129,9 +139,10 @@ def card_for(base_name, moves):
             params[key] = dict(value=value, min=spec["range"][0], max=spec["range"][1])
     knobs = "、".join("%s = %s（%s）" % (key, value, config.PARAMS[key]["meaning"]) for key, value in moves.items())
     return dict(
-        name="%s｜调参 %s" % (base_name, "，".join("%s=%s" % (key.rsplit(".", 1)[-1], value) for key, value in moves.items())),
+        name=("%s｜调参 %s" % (base_name, "，".join("%s=%s" % (key.rsplit(".", 1)[-1], value) for key, value in moves.items())))
+        if moves else base_name,
         tier=0,
-        mechanism=copy.deepcopy(MECHANISM.get(next(iter(moves)), dict(signal=["demand_sum"], action=["admit"], timing=["schedule"], feedback=["closed_loop"]))),
+        mechanism=copy.deepcopy(MECHANISM.get(next(iter(moves), None), dict(signal=["demand_sum"], action=["admit"], timing=["schedule"], feedback=["closed_loop"]))),
         params=params, causal="在「%s」的基础上改一个或几个取值：%s。取值改变的是判重线、许可预算或选队余量，从而改变在途需求之和与实例空转，两者决定平均 TTFT 和完成时间。" % (base_name, knobs),
         signature=[dict(workload="*", metric="mean_ttft_s", direction="down"), dict(workload="*", metric="makespan_s", direction="down")],
         failure="取值只对部分负载合适：在重读多的负载上减少争用，在重读少的负载上换来排队或实例空转，平均 TTFT 或完成时间回退。",

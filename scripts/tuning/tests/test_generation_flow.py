@@ -18,7 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 
-from tuning import config, daemon as core, param_search, report, wsl  # noqa: E402
+from tuning import config, daemon as core, gates, param_search, report, wsl  # noqa: E402
 from tuning.search import Finalizer, Search, finding_text, normalize_overlay  # noqa: E402
 from tuning.store import read_json, write_json  # noqa: E402
 
@@ -335,6 +335,44 @@ class GenerationFlow(unittest.TestCase):
         self.d.state["gen"] = dict(n=1, step="open", opened=False)
         Search(self.d).tick_params()
         self.assertEqual(self.d.state["candidates"], {})
+
+    def test_a_manual_candidate_dropped_into_requests_joins_the_open_generation(self):
+        """The dry run's known-answer candidate (every switch off) and anything the operator wants to try
+        by hand: ``requests/candidate_<name>.json`` with a policy, handled like a parameter candidate."""
+        self.code_lab = None
+        requests = self.tmp / "requests"
+        requests.mkdir(exist_ok=True)
+        write_json(requests / "candidate_switches_off.json", dict(name="已知答案：开关全关", policy=dict(
+            admission=dict(bandwidth_permits=False, prefill_bandwidth_selection=False))))
+        # Before a generation is open the request waits unread.
+        self.d.state.update(phase="stage0")
+        self.d.take_requests()
+        self.assertTrue((requests / "candidate_switches_off.json").exists())
+        self.assertEqual(self.d.state["candidates"], {})
+        self.d.state.update(phase="run")
+        self.d.take_requests()
+        self.assertTrue((requests / "candidate_switches_off.json").exists())   # still no open generation
+        self.d.state.update(phase="run", gen=dict(n=1, step="pipeline", opened=True, llm=[], param=[]))
+        self.d.take_requests()
+        self.assertFalse((requests / "candidate_switches_off.json").exists())
+        manual = next(c for c, r in self.d.state["candidates"].items() if r.get("manual"))
+        record = self.d.state["candidates"][manual]
+        self.assertEqual((record["kind"], record["status"], record["gen"]), ("param", "ready", 1))
+        self.assertIn(manual, self.d.state["gen"]["param"])
+        folder = self.tmp / "candidates" / manual
+        self.assertEqual(read_json(folder / "policy.json")["admission"], dict(bandwidth_permits=False, prefill_bandwidth_selection=False))
+        self.assertEqual(gates.static_gate(folder, self.d.base_dir, 0).passed, True)
+        self.assertEqual(record["card"]["name"], "已知答案：开关全关")
+        # Then it goes through the levels like any candidate.
+        self.drive()
+        self.assertEqual(record["status"], "rejected")
+        self.assertIn("淘汰", record["reason"])
+        # A policy outside the registry is refused, with the reason on the dashboard.
+        write_json(requests / "candidate_bogus.json", dict(name="乱来的", policy=dict(admission=dict(bandwidth_permits=True, fair_share_factor=99))))
+        self.d.state.update(phase="run", gen=dict(n=1, step="pipeline", opened=True, llm=[], param=[]))
+        self.d.take_requests()
+        self.assertFalse((requests / "candidate_bogus.json").exists())
+        self.assertTrue(any("手工候选「乱来的」没有受理" in a["text"] and "fair_share_factor = 99" in a["text"] for a in self.d.state["alerts"]))
 
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join

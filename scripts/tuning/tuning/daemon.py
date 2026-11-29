@@ -15,7 +15,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import config, evaluator, llm, wsl
+from . import config, evaluator, gates, llm, wsl
 from .store import Store, read_json, write_json
 
 FROZEN_FILES = ("evaluator.py", "config.py", "scope.py", "gates.py")
@@ -520,6 +520,52 @@ class Daemon:
             if self.state["phase"] == "run" and run_id in queue:
                 queue.remove(run_id)
                 queue.insert(0, run_id)
+        self.take_manual_candidates()
+
+    def take_manual_candidates(self):
+        """Values-only candidates a person drops into ``requests/candidate_*.json``.
+
+        The dry run of docs/新策略自动调优任务说明 section 8 needs one with a known answer (every switch
+        off, which must behave like plain TFS), and the operator may want to try a setting by hand. The
+        file: {"name": ..., "policy": {...}}; it joins the open generation like a parameter candidate and
+        waits, unread, until a generation is open. The same gates apply as to any candidate.
+        """
+        folder = self.ws / "requests"
+        if not folder.exists():
+            return
+        for path in sorted(folder.glob("candidate_*.json")):
+            try:
+                request = read_json(path)
+            except ValueError:
+                path.unlink()
+                continue
+            gen = self.state["gen"]
+            if self.state["phase"] != "run" or not gen.get("opened"):
+                return   # kept until a generation is open
+            from . import param_search, scope
+            from .search import Search
+            policy = request.get("policy") if isinstance(request, dict) and isinstance(request.get("policy"), dict) else {}
+            issues = ([] if policy else ["policy 不能为空"]) + gates.check_values(policy, self.capabilities())
+            issues += scope.check_launch(policy) + gates.check_param_only(policy)
+            name = str((request or {}).get("name") or "手工候选")[:80]
+            if issues:
+                self.alert("手工候选「%s」没有受理：%s" % (name, "；".join(issues)[:300]), level="error")
+                self.log("manual_candidate_refused", name=name, issues=issues)
+                path.unlink()
+                continue
+            search = Search(self)
+            moves = param_search.moves_of(policy)
+            child = search.new_candidate(kind="param", lab=None, gen=gen["n"], tier=0, status="ready", parent=None,
+                                         policy=policy, card=param_search.card_for(name, moves), moves=moves, base=None,
+                                         base_name=name, manual=True)
+            dest = search.cand_dir(child)
+            write_json(dest / "policy.json", policy)
+            write_json(dest / "card.json", self.state["candidates"][child]["card"])
+            gates.write_manifest(dest)
+            gen.setdefault("param", []).append(child)
+            self.log("manual_candidate", cand=child, name=name, policy=policy)
+            self.alert("手工候选「%s」已加入第 %d 代：%s" % (name, gen["n"], child))
+            path.unlink()
 
     # ------------------------------------------------------------ run queue
 
