@@ -12,16 +12,16 @@
  
  class ReadGate:
      def __init__(self, client, retry_interval=0.002, log_path=None, *, idle_bypass=False,
--                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None):
-+                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None,
+-                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None, tuning=None):
++                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None, tuning=None,
 +                 prefill_bandwidth_Bps=None):
          if client is None:
              raise RuntimeError("read admission requires a control connection")
          self.client = client
-@@ -43,10 +45,19 @@
-         self.remaining_Bps = None
-         self.light_limit_Bps = None
+@@ -45,10 +47,19 @@
          self.rejected_this_step = False
+         # The run's admission config: the strategy knobs are read from it (see sim/request_profile.py).
+         self.tuning = dict(tuning or {})
 +        self.prefill_bandwidth_Bps = prefill_bandwidth_Bps
 +        self.prefill_snapshot = None
 +        self.prefill_replies = deque()
@@ -39,7 +39,7 @@
              self.client.enable_idle_bypass()
  
      def log(self, event, **fields):
-@@ -57,10 +68,12 @@
+@@ -59,10 +70,12 @@
  
      def begin_step(self, scheduler=None):
          self.client.check()  # Surface a late stream failure even on all-light rounds.
@@ -53,7 +53,7 @@
                  items.intersection_update(live)
              for mapping in (self.permits, self.generations):
                  for rid in tuple(mapping):
-@@ -104,6 +117,8 @@
+@@ -106,6 +119,8 @@
  
      def select_waiting(self, scheduler, native_queue):
          request = native_queue.peek_request()
@@ -62,7 +62,7 @@
          if self.light_limit_Bps is None:
              return native_queue, request
          # A new heavy request at the native head gets an opportunity to
-@@ -139,7 +154,65 @@
+@@ -147,7 +162,77 @@
                   source="current_denial" if self.rejected_this_step else "previous_denial")
          return queue, selected
  
@@ -94,6 +94,10 @@
 +                    hint = self.hint(candidate)
 +                    self.snapshot_candidates[rid] = (
 +                        queue, candidate, hint.get("pressure_Bps", 0.0), hint["is_heavy_read"])
++            if self.tuning.get("snapshot_order", "queue") == "pressure":
++                # Lightest first instead of queue order (skipped_waiting, then waiting).
++                self.snapshot_candidates = dict(sorted(
++                    self.snapshot_candidates.items(), key=lambda item: (item[1][2], item[1][1].arrival_time)))
 +            self.snapshot_min = min(self.snapshot_candidates.values(),
 +                                    key=lambda item: item[2], default=None)
 +            self.snapshot_heavy_count = sum(item[3] for item in self.snapshot_candidates.values())
@@ -101,12 +105,20 @@
 +        if smallest is None:
 +            return native_queue, request
 +
-+        remaining = self.prefill_bandwidth_Bps - snapshot["other_active_Bps"]
++        link = self.prefill_bandwidth_Bps
++        remaining = (float(self.tuning.get("headroom_factor", 1.0)) * (link - snapshot["other_active_Bps"])
++                     - float(self.tuning.get("headroom_reserve_fraction", 0.0)) * link)
 +        all_over_budget = smallest[2] > remaining
 +        if all_over_budget:
-+            choice = (next(item for item in self.snapshot_candidates.values()
-+                           if item is smallest or item[3])
-+                      if self.snapshot_heavy_count else smallest)
++            pick = self.tuning.get("all_over_pick", "first_heavy")
++            if pick == "native":
++                return native_queue, request
++            if pick == "smallest" or not self.snapshot_heavy_count:
++                choice = smallest
++            else:
++                # In candidate order: the first heavy request, or the minimum if it comes first.
++                choice = next(item for item in self.snapshot_candidates.values()
++                              if item is smallest or item[3])
 +        else:
 +            choice = next(item for item in self.snapshot_candidates.values()
 +                          if item[3] or item[2] <= remaining)
@@ -128,7 +140,7 @@
          if request is queue.peek_request():
              return queue.pop_request()
          queue.remove_request(request)
-@@ -178,6 +251,8 @@
+@@ -186,6 +271,8 @@
              load_attempt_id=1, storage_hint=hint)
          self.log("read_acquire_response", request_id=rid, start_ns=start,
                   duration_ns=time.monotonic_ns()-start, **response)
@@ -137,7 +149,7 @@
          if response.get('bypass'):
              self.bypassed.add(rid)
              self.log('read_admission_bypassed', request_id=rid, reason=response.get('reason'))
-@@ -215,15 +290,28 @@
+@@ -224,15 +311,28 @@
          self.log("read_permit_rollback", request_id=rid, permit_id=permit)
  
      def after_allocation(self, request, external_tokens, scheduled_tokens):
@@ -169,12 +181,12 @@
          if token is None:
              self.bypassed.add(request.request_id)
              self.force_candidate = None
-@@ -384,7 +472,9 @@
-             tier_kv_bytes_per_token=(cfg['storage']['kv_bytes_per_token']
-                 if cfg['admission'].get('profile_source') == 'dynamo_tier' else None),
-             bandwidth_share_Bps=(cfg['admission']['reference_bandwidth_Bps'] / cfg['workers']
--                if cfg['admission'].get('bandwidth_permits') else None))
-+                if cfg['admission'].get('bandwidth_permits') else None),
+@@ -395,7 +495,9 @@
+             bandwidth_share_Bps=(cfg['admission']['reference_bandwidth_Bps'] * float(cfg['admission'].get('permit_budget_factor', 1.0))
+                 / (float(cfg['admission'].get('fair_share_factor', 1.0)) * cfg['workers'])
+                 if cfg['admission'].get('bandwidth_permits') else None),
+-            tuning=cfg['admission'])
++            tuning=cfg['admission'],
 +            prefill_bandwidth_Bps=(cfg['admission']['reference_bandwidth_Bps']
 +                if cfg['admission'].get('prefill_bandwidth_selection') else None))
  
@@ -225,7 +237,7 @@
                      result.set_result(response)
 --- a/sim/stack/feedback.py
 +++ b/sim/stack/feedback.py
-@@ -76,14 +76,21 @@
+@@ -76,15 +76,22 @@
              self.close()
              raise
  
@@ -241,16 +253,17 @@
      def force_admit_async(self, rid, hint, proof):
          self.check()
          return self.outbox.force(rid, hint, proof)
-+
+ 
 +    def prefill_started_async(self, rid, *, hint=None, proof=None, external_load=True):
 +        self.check()
 +        return self.outbox.prefill_started(rid, hint=hint, proof=proof, external_load=external_load)
- 
++
      def control(self, op, rid, **payload):
          """Immediate reply; ambiguous transport errors fail the run closed.
+ 
 --- a/sim/stack/best_effort.py
 +++ b/sim/stack/best_effort.py
-@@ -98,7 +98,7 @@
+@@ -100,7 +100,7 @@
          self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1,
                                                          thread_name_prefix='tfs-reconnect')
          self.recovery = None
@@ -259,7 +272,7 @@
          try:
              self.client = factory()
          except Exception as exc:
-@@ -108,8 +108,8 @@
+@@ -110,8 +110,8 @@
          if self.recovery is not None and self.recovery.done():
              try:
                  self.client = self.recovery.result()
@@ -270,7 +283,7 @@
                  LOG.info('TFS control connection recovered')
              except Exception as exc:
                  LOG.warning('TFS control reconnect failed: %s', exc)
-@@ -131,15 +131,18 @@
+@@ -133,15 +133,18 @@
          if self.client is not None:
              try:
                  self.client.check()
@@ -280,24 +293,23 @@
              except Exception as exc:
                  self._failed(exc)
  
+-    def enable_idle_bypass(self):
+-        self.idle_enabled = True
 +    def enable_ordered_controls(self):
 +        self.ordered_controls_enabled = True
-+        if self.client is not None:
+         if self.client is not None:
+-            self.client.enable_idle_bypass()
 +            self.client.enable_ordered_controls()
 +
-     def enable_idle_bypass(self):
--        self.idle_enabled = True
--        if self.client is not None:
--            self.client.enable_idle_bypass()
++    def enable_idle_bypass(self):
 +        self.enable_ordered_controls()
  
      @property
      def outbox(self):
-@@ -154,6 +157,16 @@
-         except Exception as exc:
+@@ -157,6 +160,16 @@
              self._failed(exc)
              return None, time.monotonic()
-+
+ 
 +    def prefill_started_async(self, request_id, *, hint=None, proof=None, external_load=True):
 +        self.check()
 +        if self.client is not None:
@@ -307,9 +319,10 @@
 +            except Exception as exc:
 +                self._failed(exc)
 +        return None, time.monotonic(), None
- 
++
      def control(self, op, request_id, **fields):
          self.check()
+         if self.client is not None:
 --- a/scripts/stack_vllm_worker.py
 +++ b/scripts/stack_vllm_worker.py
 @@ -146,7 +146,8 @@

@@ -1,9 +1,9 @@
 --- a/sim/stack/read_admission.py
 +++ b/sim/stack/read_admission.py
-@@ -45,7 +45,10 @@
-             if self.bandwidth_permits:
-                 share = self.bandwidth_limit_Bps / self.c["worker_count"]
-                 hint["is_heavy_read"] = hint["is_heavy_read"] and profile.pressure_Bps > share
+@@ -53,7 +53,10 @@
+                 # otherwise) also reaches the P75 threshold.
+                 over = profile.pressure_Bps > self.fair_share_Bps
+                 hint["is_heavy_read"] = over and (hint["is_heavy_read"] or not self.c.get("heavy_needs_quantile", True))
 +            if self.bandwidth_permits or self.c.get("prefill_bandwidth_selection"):
                  hint["pressure_Bps"] = round(profile.pressure_Bps)  # Integer B/s survives the RPC wire.
 +            if self.c.get("force_light"):
@@ -185,7 +185,7 @@
      durations = [r['duration_ns']/1e6 for r in responses]
      return dict(status='pass', requests=len(records), hints_received=len(received),
                  rpc_transport=rpc['transport'] if rpc else 'legacy_unix',
-@@ -196,6 +199,43 @@
+@@ -200,6 +203,43 @@
                  peak_held_Bps=peak, oversized_alone_grants=oversized, final_held_Bps=0.)
  
  
@@ -241,7 +241,7 @@
          assert not any(e['event']=='feedback_received' and e.get('engine_id') for e in status['events'])
      records = status["records"]
      assert status["status"]=="ready" and not status["invalid_reasons"]
-@@ -630,7 +631,8 @@
+@@ -632,7 +633,8 @@
              status = request_json('http://127.0.0.1:28766/sim/admission')
              status['routing_score'] = score_snapshot()
              status = save_admission_snapshot(

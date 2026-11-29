@@ -5,11 +5,11 @@
  class ReadGate:
      def __init__(self, client, retry_interval=0.002, log_path=None, *, idle_bypass=False,
 -                 tier_kv_bytes_per_token=None):
-+                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None):
++                 tier_kv_bytes_per_token=None, bandwidth_share_Bps=None, tuning=None):
          if client is None:
              raise RuntimeError("read admission requires a control connection")
          self.client = client
-@@ -39,6 +39,10 @@
+@@ -39,6 +39,12 @@
          self.log_path = Path(log_path) if log_path else None
          self.idle_bypass = idle_bypass
          self.tier_kv_bytes_per_token = tier_kv_bytes_per_token
@@ -17,10 +17,12 @@
 +        self.remaining_Bps = None
 +        self.light_limit_Bps = None
 +        self.rejected_this_step = False
++        # The run's admission config: the strategy knobs are read from it (see sim/request_profile.py).
++        self.tuning = dict(tuning or {})
          self.force_candidate = None
          self.force_committed = False
          self.idle_proof = None
-@@ -63,6 +67,7 @@
+@@ -63,6 +69,7 @@
                      if rid not in live:
                          del mapping[rid]
          self.round += 1
@@ -28,11 +30,10 @@
          self.pending_allocation.clear()
          self.full = time.monotonic() < self.full_until
          self.force_candidate = None
-@@ -96,6 +101,49 @@
-             self.seen.add(request.request_id)
+@@ -97,6 +104,55 @@
              self.log("storage_hint_received", request_id=request.request_id, hint=hint)
          return hint
-+
+ 
 +    def select_waiting(self, scheduler, native_queue):
 +        request = native_queue.peek_request()
 +        if self.light_limit_Bps is None:
@@ -58,12 +59,18 @@
 +
 +        limit = self.light_limit_Bps
 +        fits = [item for item in candidates if item[2] <= limit]
-+        if fits:
-+            queue, selected, pressure = min(fits, key=lambda item: (
-+                -item[2], item[1].arrival_time))
-+        else:
++        pick = self.tuning.get("light_pick", "largest_fit")
++        if pick == "earliest":
++            # Arrival order first: the earliest light request, whether or not it fits.
++            queue, selected, pressure = min(candidates, key=lambda item: item[1].arrival_time)
++        elif pick == "smallest" or not fits:
++            # Nothing fits, or the knob asks for it: the smallest demand, earlier one first.
 +            queue, selected, pressure = min(candidates, key=lambda item: (
 +                item[2], item[1].arrival_time))
++        else:
++            # Default: the largest request that fits the remaining budget; ties go to the earlier one.
++            queue, selected, pressure = min(fits, key=lambda item: (
++                -item[2], item[1].arrival_time))
 +        self.log("bandwidth_light_selected", request_id=selected.request_id,
 +                 pressure_Bps=pressure, limit_Bps=limit, fitted=bool(fits),
 +                 remaining_Bps=self.remaining_Bps,
@@ -75,10 +82,11 @@
 +            return queue.pop_request()
 +        queue.remove_request(request)
 +        return request
- 
++
      def allow(self, request, external_tokens=None):
          hint = self.hint(request)
-@@ -114,7 +162,12 @@
+         if external_tokens is None:
+@@ -114,7 +170,12 @@
              return True  # No permit RPC. Commit only after native allocate_slots.
          if self.force_committed:
              return False  # Exactly one forced request in this native round.
@@ -92,7 +100,7 @@
              if rid not in self.skipped:
                  self.log("read_skipped_full", request_id=rid)
                  self.skipped.add(rid)
-@@ -130,11 +183,19 @@
+@@ -130,11 +191,20 @@
              self.log('read_admission_bypassed', request_id=rid, reason=response.get('reason'))
              return True
          if response["granted"]:
@@ -107,12 +115,13 @@
              raise RuntimeError(f"unexpected acquire response: {response}")
 +        if self.bandwidth_share_Bps is not None:
 +            self.remaining_Bps = response["remaining_Bps"]
-+            self.light_limit_Bps = min(self.remaining_Bps, self.bandwidth_share_Bps)
++            self.light_limit_Bps = min(self.remaining_Bps,
++                                       float(self.tuning.get("light_limit_factor", 1.0)) * self.bandwidth_share_Bps)
 +            self.rejected_this_step = True
          self.full = True
          self.full_until = time.monotonic()+self.retry_interval
          return False
-@@ -222,9 +283,27 @@
+@@ -222,9 +292,27 @@
      if len(queries) != 1:
          raise RuntimeError("expected one external KV query anchor")
      query = queries[0]
@@ -141,20 +150,23 @@
      step_skipped_waiting.prepend_request(request)
      continue
  ''').body[0]
-@@ -303,7 +382,9 @@
+@@ -303,7 +391,11 @@
              config_path.parent/f"worker{worker}.read_admission.jsonl",
              idle_bypass=cfg['admission'].get('idle_bypass',False),
              tier_kv_bytes_per_token=(cfg['storage']['kv_bytes_per_token']
 -                if cfg['admission'].get('profile_source') == 'dynamo_tier' else None))
 +                if cfg['admission'].get('profile_source') == 'dynamo_tier' else None),
-+            bandwidth_share_Bps=(cfg['admission']['reference_bandwidth_Bps'] / cfg['workers']
-+                if cfg['admission'].get('bandwidth_permits') else None))
++            bandwidth_share_Bps=(cfg['admission']['reference_bandwidth_Bps'] * float(cfg['admission'].get('permit_budget_factor', 1.0))
++                / (float(cfg['admission'].get('fair_share_factor', 1.0)) * cfg['workers'])
++                if cfg['admission'].get('bandwidth_permits') else None),
++            tuning=cfg['admission'])
  
      @functools.wraps(original_add)
      def add_request(self, request):
 --- a/scripts/stack_vllm_worker.py
 +++ b/scripts/stack_vllm_worker.py
-@@ -147,5 +147,11 @@
+@@ -146,6 +146,12 @@
+         from sim.stack.scheduler_admission import install_scheduler_adapter
          if load_stack_config().get("server_dynamo"):
              os.environ["DYN_TFS_VLLM"] = "1"
 +            if load_stack_config()["admission"].get("bandwidth_permits"):

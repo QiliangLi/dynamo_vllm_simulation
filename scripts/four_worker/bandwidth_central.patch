@@ -1,9 +1,33 @@
 --- a/sim/request_profile.py
 +++ b/sim/request_profile.py
-@@ -58,6 +58,8 @@
+@@ -58,6 +58,32 @@
           "idle_bypass": False}
      a.update(c.get("admission", {}))
      a.setdefault("dev_mode", False)
++    # Knobs of the bandwidth strategies. The defaults reproduce the behaviour they had
++    # before the knobs existed; the tuning workflow sets them through policy.json.
++    for key, default in (("fair_share_factor", 1.0), ("heavy_needs_quantile", True), ("permit_budget_factor", 1.0),
++                         ("max_heavy_permits", 0), ("light_limit_factor", 1.0), ("light_pick", "largest_fit"),
++                         ("headroom_factor", 1.0), ("headroom_reserve_fraction", 0.0), ("all_over_pick", "first_heavy"),
++                         ("snapshot_order", "queue")):
++        a.setdefault(key, default)
++    for key in ("fair_share_factor", "permit_budget_factor", "light_limit_factor", "headroom_factor",
++                "headroom_reserve_fraction"):
++        if type(a[key]) not in (int, float) or not math.isfinite(a[key]):
++            raise ValueError(f"admission.{key} must be a finite number")
++    if (min(a["fair_share_factor"], a["permit_budget_factor"], a["headroom_factor"]) <= 0
++            or a["light_limit_factor"] < 0 or not 0 <= a["headroom_reserve_fraction"] < 1):
++        raise ValueError("bad bandwidth strategy factors")
++    if type(a["heavy_needs_quantile"]) is not bool:
++        raise ValueError("admission.heavy_needs_quantile must be boolean")
++    if type(a["max_heavy_permits"]) is not int or a["max_heavy_permits"] < 0:
++        raise ValueError("admission.max_heavy_permits must be a nonnegative integer")
++    if a["light_pick"] not in ("largest_fit", "smallest", "earliest"):
++        raise ValueError("admission.light_pick must be largest_fit, smallest or earliest")
++    if a["all_over_pick"] not in ("first_heavy", "smallest", "native"):
++        raise ValueError("admission.all_over_pick must be first_heavy, smallest or native")
++    if a["snapshot_order"] not in ("queue", "pressure"):
++        raise ValueError("admission.snapshot_order must be queue or pressure")
 +    if a.get("bandwidth_permits"):
 +        a["worker_count"] = c["workers"]
      if type(a["dev_mode"]) is not bool:
@@ -55,13 +79,13 @@
  import uuid
  
  from sim.admission import AdmissionController
-@@ -15,7 +16,19 @@
+@@ -15,8 +16,26 @@
          self.permits = {}
          self.permit_keys = {}
          self.placement = config.get("placement", "gateway")
 +        self.bandwidth_permits = config.get("bandwidth_permits", False)
          super().__init__(config)
-+
+ 
 +    @property
 +    def held_Bps(self):
 +        # Immutable arrival profiles already belong to the lease records.
@@ -71,22 +95,31 @@
 +
 +    @property
 +    def bandwidth_limit_Bps(self):
-+        return self.c["reference_bandwidth_Bps"]
- 
++        return self.c["reference_bandwidth_Bps"] * float(self.c.get("permit_budget_factor", 1.0))
++
++    @property
++    def fair_share_Bps(self):
++        # What one worker may claim on its own: the permit budget split evenly, widened or
++        # narrowed by fair_share_factor. The worker gate uses the same formula for its light limit.
++        return self.bandwidth_limit_Bps / (float(self.c.get("fair_share_factor", 1.0)) * self.c["worker_count"])
++
      def is_heavy(self, profile):
          hint = self.hints.get(profile.request_id)
-@@ -29,6 +42,10 @@
+         return hint["is_heavy_read"] if hint is not None else super().is_heavy(profile)
+@@ -29,6 +48,12 @@
                          is_heavy_read=bool(profile.estimated_read_bytes > 0 and super().is_heavy(profile)),
                          estimated_remote_read_bytes=profile.estimated_read_bytes,
                          threshold_version=self.threshold_version)
 +            if self.bandwidth_permits:
-+                share = self.bandwidth_limit_Bps / self.c["worker_count"]
-+                hint["is_heavy_read"] = hint["is_heavy_read"] and profile.pressure_Bps > share
++                # Heavy only when the demand exceeds the fair share, and (unless the knob says
++                # otherwise) also reaches the P75 threshold.
++                over = profile.pressure_Bps > self.fair_share_Bps
++                hint["is_heavy_read"] = over and (hint["is_heavy_read"] or not self.c.get("heavy_needs_quantile", True))
 +                hint["pressure_Bps"] = round(profile.pressure_Bps)  # Integer B/s survives the RPC wire.
              self.hints[profile.request_id] = hint
              self._log("storage_hint_created", now_s, id=profile.request_id, hint=hint)
  
-@@ -62,7 +79,7 @@
+@@ -62,7 +87,7 @@
                                                    if force else ("reserved", "submitted")),
                          permit_id=permit["permit_id"], reason=permit["state"], replay=True)
          if force:
@@ -95,7 +128,7 @@
                  raise ValueError('idle bypass is disabled')
              if (not isinstance(permit_id, str) or len(permit_id) != 32
                      or uuid.UUID(hex=permit_id).hex != permit_id or permit_id in self.permits):
-@@ -87,25 +104,46 @@
+@@ -87,25 +112,48 @@
          if rec.worker_id == -1:
              rec.worker_id = worker
              self._log("worker_assigned", now_s, id=rid, worker=worker)
@@ -110,7 +143,9 @@
 +                             budget_Bps=limit)
 +            # A request larger than the entire link can still run alone.
 +            # An already occupied ledger must have room for the entire new request.
-+            if before and held_Bps + demand > limit:
++            # max_heavy_permits (0 = no such limit) additionally caps how many heavy reads run at once.
++            cap = int(self.c.get("max_heavy_permits", 0) or 0)
++            if (before and held_Bps + demand > limit) or (cap and before >= cap):
 +                remaining = max(0., limit - held_Bps)
 +                self._log("read_permit_denied", now_s, id=rid, worker=worker,
 +                          reason="full", held=before, cap=self.cap,
@@ -185,7 +220,7 @@
      durations = [r['duration_ns']/1e6 for r in responses]
      return dict(status='pass', requests=len(records), hints_received=len(received),
                  rpc_transport=rpc['transport'] if rpc else 'legacy_unix',
-@@ -146,7 +153,47 @@
+@@ -146,7 +153,51 @@
                  acquire_rpc_mean_wall_ms=statistics.mean(durations) if durations else 0,
                  acquire_rpc_p50_wall_ms=statistics.median(durations) if durations else 0,
                  acquire_rpc_p95_wall_ms=sorted(durations)[int(.95*(len(durations)-1))] if durations else 0,
@@ -194,15 +229,19 @@
 +
 +
 +def check_bandwidth_ledger(events, records, hints, permits, config):
-+    limit = config['admission']['reference_bandwidth_Bps']
-+    share = limit / config['workers']
++    # Same formulas as the ledger: the knobs are read from the run's own config.
++    adm = config['admission']
++    limit = adm['reference_bandwidth_Bps'] * float(adm.get('permit_budget_factor', 1.0))
++    share = limit / (float(adm.get('fair_share_factor', 1.0)) * config['workers'])
++    needs_quantile = adm.get('heavy_needs_quantile', True)
++    cap = int(adm.get('max_heavy_permits', 0) or 0)
 +    thresholds = {e['threshold_version']: e['theta'] for e in events
 +                  if e['event'] == 'threshold_updated'}
 +    for rid, hint in hints.items():
 +        demand = records[rid]['profile']['pressure_Bps']
 +        theta = thresholds[hint['threshold_version']]
 +        assert hint['pressure_Bps'] == round(demand)
-+        assert hint['is_heavy_read'] == (demand > share and theta is not None and demand >= theta)
++        assert hint['is_heavy_read'] == (demand > share and ((theta is not None and demand >= theta) or not needs_quantile))
 +    active = {}
 +    peak = 0.
 +    oversized = 0
@@ -212,7 +251,7 @@
 +            demand = hints[e['id']]['pressure_Bps']
 +            assert e['pressure_Bps'] == demand and e['budget_Bps'] == limit
 +            assert math.isclose(e['held_Bps_before'], before)
-+            allowed = not active or before + demand <= limit
++            allowed = (not active or before + demand <= limit) and (not cap or len(active) < cap)
 +            if e['event'] == 'read_permit_denied':
 +                assert not allowed
 +                assert e['held_Bps'] == e['held_Bps_before']
@@ -264,19 +303,19 @@
  def create_app(config, upstream, feedback_socket=None, event_log=None, *,
 --- a/sim/stack/load_observation.py
 +++ b/sim/stack/load_observation.py
-@@ -60,6 +60,12 @@
-         _observers[key] = LoadObserver(path, int(os.environ.get('SIM_STACK_WORKER_ID', '0')))
-         atexit.register(_observers[key].close)
+@@ -62,6 +62,12 @@
      return _observers[key]
-+
-+
+ 
+ 
 +def with_audit_events(status, folder):
 +    """Read the full central log in the offline process, in append order."""
 +    with (folder / "admission.events.jsonl").open(encoding="utf-8") as stream:
 +        return dict(status, events=[json.loads(line) for line in stream])
- 
- 
++
++
  def with_local_observations(status, paths):
+     """Return a report copy. Never feed local observations into online admission.
+ 
 --- a/scripts/run_tfs_stack.py
 +++ b/scripts/run_tfs_stack.py
 @@ -24,11 +24,14 @@
@@ -315,7 +354,7 @@
      from sim.stack.clock import TimeScale
      clock = TimeScale.from_config(config)
      assert status.get("wall_time_scale",1.)==report.get("wall_time_scale",1.)==storage.get("wall_time_scale",1.)==clock.factor
-@@ -623,7 +627,8 @@
+@@ -627,7 +631,8 @@
              wait_for(score_drained,5)
              status = request_json('http://127.0.0.1:28766/sim/admission')
              status['routing_score'] = score_snapshot()
