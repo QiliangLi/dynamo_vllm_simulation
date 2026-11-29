@@ -2,19 +2,26 @@
 """Build one four-worker harness, apply an optional candidate overlay, replay, summarize.
 
 Runs inside WSL with the package venv. It mirrors ``scripts/run_4w25.sh`` step by
-step, then adds what the tuning workflow needs: an overlay, a policy merge, an
-optional port offset for parallel runs, a diff of the harness against the frozen
-base, and a per-run digest (digest.py). Every run gets a fresh output directory.
+step, then adds what the tuning workflow needs: the four strategy patches, an
+overlay, a policy merge, an optional port offset, a diff of the harness against
+the frozen base, and a per-run digest (digest.py). Every run gets a fresh output
+directory.
+
+The arms:
+  light         stack.patch + light.patch, as the entry's light arm
+  tfs           stack.patch, as the entry's tfs arm
+  any other     stack.patch + the four strategy patches, then the config the policy sets
+  candidate     the same, plus the overlay
 
 Usage:
   run_tuning.py SPEC_JSON                   run one spec
-  run_tuning.py --base-manifest OUT.json    hash a harness built with no overlay
+  run_tuning.py --base-manifest OUT.json    hash harnesses built with no overlay
 
 Spec fields:
-  out (new directory)   bench or input_dir   arm: light | tfs | candidate
-  overlay (directory)   policy (object)      max_tier (default 0)
+  out (new directory)   bench or input_dir   arm: light | tfs | candidate | a factory arm
+  strategy (bool)       overlay (directory)  policy (object)      max_tier (default 0)
   port_offset           workers (default 4)  bench_dir (with a prebuilt input)
-  export_dir            timeout_s (default 1500)
+  export_dir            timeout_s (default 1500)   heavy_spread (off/5/10/100)   server
 """
 import argparse
 import csv
@@ -43,6 +50,13 @@ from tuning import scope  # noqa: E402
 
 PORT_LITERALS = ("28765", "28766", "28767", "29111")
 PORT_RE = re.compile(r"\b(" + "|".join(PORT_LITERALS) + r")\b")
+# The entry's strategy patches, in the order scripts/run_4w25.sh applies them. Every candidate harness
+# carries all four: an arm is the config, not the patch set.
+STRATEGY_PATCHES = ("bandwidth_central.patch", "bandwidth_scheduler.patch",
+                    "snapshot_central.patch", "snapshot_scheduler.patch")
+DEFAULT_SERVER = Path.home() / ".cache/dynamo-server-sim/build-1.2/python"
+HEAVY_SPREAD_SERVER = Path.home() / ".cache/dynamo-server-sim/build-heavy-spread/python"
+SPREAD_VALUES = ("5", "10", "100")
 
 
 class RunError(Exception):
@@ -116,21 +130,36 @@ def prepare_input(spec, out, python):
 
 
 def merge_policy(config, policy, max_tier):
+    """Merge a candidate's policy into the run's config. The ``launch`` section is not config: it is
+    the entry's launch flag --heavy-spread, returned separately."""
     if not policy:
-        return
+        return None
     bad = scope.check_policy(policy, max_tier)
     if bad:
         raise RunError("policy keys outside the open scope: %s" % bad)
+    launch = policy.get("launch")
+    spread = launch.get("heavy_spread") if isinstance(launch, dict) else None
     for section, values in policy.items():
+        if section == "launch":
+            continue
         if not isinstance(values, dict):
             raise RunError("policy.%s must be an object" % section)
         target = config.setdefault(section, {})
         for key, value in values.items():
             target[key] = value
+    return spread
+
+
+def apply_patches(harness, names):
+    patches = REPO / "scripts" / "four_worker"
+    for name in names:
+        with (patches / name).open("rb") as stream:
+            subprocess.run(["patch", "-s", "-d", str(harness), "-p1"], stdin=stream, check=True)
 
 
 def build_harness(spec, out, python):
-    """The entry's harness sequence, then the overlay, the base diff and the port offset."""
+    """The entry's harness sequence, the strategy patches when the arm has them, then the overlay,
+    the base diff and the port offset."""
     harness = out / "harness"
     harness.mkdir()
     for name in ("scripts", "sim", "patched"):
@@ -141,22 +170,24 @@ def build_harness(spec, out, python):
         os.symlink(DV / item, harness / item)
     subprocess.run([str(python), str(harness / "scripts" / "apply_ascend_patch.py")], check=True,
                    stdout=subprocess.DEVNULL)
-    patches = REPO / "scripts" / "four_worker"
-    for name in ["stack.patch"] + (["light.patch"] if spec.get("arm") == "light" else []):
-        with (patches / name).open("rb") as stream:
-            subprocess.run(["patch", "-s", "-d", str(harness), "-p1"], stdin=stream, check=True)
+    arm, strategy = spec.get("arm"), bool(spec.get("strategy"))
+    names = ["stack.patch"] + (["light.patch"] if arm == "light" else [])
+    apply_patches(harness, names)
+    if strategy:
+        apply_patches(harness, STRATEGY_PATCHES)
 
     files = overlay_files(spec.get("overlay"))
     bad = scope.check_overlay_paths(files, int(spec.get("max_tier") or 0))
     if bad:
         raise RunError("overlay files outside the open scope: %s" % bad)
-    # The arm's own patch (light.patch) may change files; record exactly which.
-    base = read_json(spec["base_manifest"])["harness"] if spec.get("base_manifest") else {}
+    # The frozen base of this arm: light, plain (stack only) or with the strategy patches.
+    base_all = read_json(spec["base_manifest"]) if spec.get("base_manifest") else {}
+    base = base_all.get("light" if arm == "light" else ("harness" if strategy else "plain")) or base_all.get("harness") or {}
     patched = tree_hashes(harness)
     arm_changed = sorted(k for k in patched if k in base and base[k] != patched[k])
     stray = [k for k in patched if k not in base] + [k for k in base if k not in patched]
     if base and stray:
-        raise RunError("patched harness differs from the frozen base: %s" % stray)
+        raise RunError("patched harness differs from the frozen base: %s" % stray[:20])
     for rel, src in files.items():
         dest = harness / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +242,11 @@ def kill_run_processes(harness, out):
 
 
 def replay(spec, harness, out, python, input_dir):
-    server = Path(spec.get("server") or Path.home() / ".cache/dynamo-server-sim/build-1.2/python")
+    spread = spec.get("heavy_spread")
+    if spread not in (None, "off") and str(spread) not in SPREAD_VALUES:
+        raise RunError("heavy_spread must be off, 5, 10 or 100, not %r" % (spread,))
+    # The spread lives in the Rust router: it needs the Dynamo build that has the flag.
+    server = Path(spec.get("server") or (HEAVY_SPREAD_SERVER if spread in SPREAD_VALUES else DEFAULT_SERVER))
     admission = (spec.get("policy") or {}).get("admission") or {}
     env = dict(os.environ, PYTHONHASHSEED="0", HF_HUB_OFFLINE="1", VLLM_PLUGINS="", TMPDIR="/tmp",
                DYN_TCP_RPC_HOST="127.0.0.1", DYN_TCP_REQUEST_TIMEOUT="60", DYN_TFS_CONTROL_TIMEOUT_MS="3000")
@@ -221,6 +256,8 @@ def replay(spec, harness, out, python, input_dir):
     # The entry forces --no-idle-bypass. A candidate may opt back in through its policy.
     if admission.get("idle_bypass") is not True:
         cmd.append("--no-idle-bypass")
+    if spread in SPREAD_VALUES:
+        cmd += ["--heavy-spread", spread]
     cmd += ["--server-dynamo", str(server), "--output", str(out / "run")]
     with (out / "run.log").open("w") as log:
         proc = subprocess.Popen(cmd, cwd=harness, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -236,7 +273,7 @@ def replay(spec, harness, out, python, input_dir):
 
 # ---------------------------------------------------------------- summary
 
-def summarize(run, bench_dir, arm):
+def summarize(run, bench_dir, arm, spec_policy=None):
     """Client-side metrics: the formulas of scripts/four_worker/summary.py, any worker count."""
     def need(condition, message):
         if not condition:
@@ -258,7 +295,7 @@ def summarize(run, bench_dir, arm):
     need(all(hints[mapping[row["id"]]]["estimated_remote_read_bytes"] == int(row["read_bytes"]) for row in rows),
          "hint bytes differ from requests.csv")
     marked = {row["id"] for row in rows if hints[mapping[row["id"]]]["is_heavy_read"]}
-    if arm == "light":
+    if arm == "light" or ((spec_policy or {}).get("admission") or {}).get("force_light"):
         need(not marked and gate["grants"] == 0, "the light arm marked or granted something")
 
     workers = sorted(run.glob("worker*.steps.jsonl"))
@@ -318,11 +355,19 @@ def run(spec_path):
         input_dir = prepare_input(spec, out, python)
         config_path = input_dir / "config.json"
         config = read_json(config_path)
-        merge_policy(config, spec.get("policy"), int(spec.get("max_tier") or 0))
+        policy = spec.get("policy")
+        # The launch flag comes from the policy's launch section when the orchestrator did not set it.
+        launch_spread = merge_policy(config, policy, int(spec.get("max_tier") or 0))
+        if spec.get("heavy_spread") is None:
+            spec["heavy_spread"] = launch_spread
+        elif launch_spread is not None and str(spec.get("heavy_spread")) != str(launch_spread):
+            raise RunError("heavy_spread in the spec (%r) and in the policy's launch section (%r) differ"
+                           % (spec.get("heavy_spread"), launch_spread))
+        spec["heavy_spread"] = str(spec["heavy_spread"]) if spec.get("heavy_spread") not in (None, "off") else None
         config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
         harness = build_harness(spec, out, python)
         replay(spec, harness, out, python, input_dir)
-        summary = summarize(out / "run", Path(spec["bench_dir"]), spec.get("arm"))
+        summary = summarize(out / "run", Path(spec["bench_dir"]), spec.get("arm"), policy)
         run_digest = digest(out / "run", Path(spec["bench_dir"]), summary)
         payload = dict(status="done", started=started, finished=time.time(),
                        summary={k: v for k, v in summary.items() if k != "worker_of"}, digest=run_digest)
@@ -347,15 +392,22 @@ def run(spec_path):
 
 
 def base_manifest(path):
-    """Hash a harness built exactly like the entry's tfs arm; list the files holding port literals."""
+    """Hash the three harnesses a run can start from, built exactly like the entry's arms: the one
+    with the strategy patches (``harness``, what candidates and factory arms diff against), the plain
+    one (``plain``, the tfs arm) and the light one. List the files holding port literals."""
     with tempfile.TemporaryDirectory(prefix="tuning-base-") as tmp:
         tmp = Path(tmp)
-        (tmp / "input").mkdir()
-        harness = build_harness(dict(arm="tfs"), tmp, DV / ".venv" / "bin" / "python")
-        hashes = tree_hashes(harness)
-        ports = [rel for rel in hashes if rel.endswith(".py")
-                 and PORT_RE.search((harness / rel).read_text(errors="replace"))]
-        write_json(path, dict(harness=hashes, port_files=ports))
+        python = DV / ".venv" / "bin" / "python"
+        trees, ports = {}, []
+        for key, spec in (("harness", dict(arm="candidate", strategy=True)), ("plain", dict(arm="tfs")),
+                          ("light", dict(arm="light"))):
+            work = tmp / key
+            (work / "input").mkdir(parents=True)
+            harness = build_harness(spec, work, python)
+            trees[key] = tree_hashes(harness)
+            ports = [rel for rel in trees[key] if rel.endswith(".py")
+                     and PORT_RE.search((harness / rel).read_text(errors="replace"))]
+        write_json(path, dict(**trees, port_files=ports))
         return ports
 
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""Derive the stress workloads from the frozen inputs (design section 9, G4).
+"""Derive the stress workloads from the frozen inputs (docs/新策略自动调优任务说明-20261128.md,
+section 5, G4).
 
 Runs inside WSL with the package venv. Each stress workload is written as
 ``<out>/<name>/input/{config.json,trace.jsonl}`` and ``<out>/<name>/bench/{manifest.json,requests.csv}``,
 which is what scripts/tuning/wsl/run_tuning.py needs for a prebuilt input. The
-frozen benchmark directories are never modified.
+frozen benchmark directories are never modified. The list of stress workloads
+is ``tuning/config.py``'s ``STRESS_SPECS``: one list for the workflow and for this script.
 
 A "mix" takes the requests of one class (or two) out of ONE frozen trace and
 re-spaces them uniformly. It must not mix several traces: requests of different
@@ -22,26 +24,12 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "scripts" / "tuning"))
+from tuning.config import MIX_WINDOW_S, STRESS_SPECS, WORKLOADS  # noqa: E402
 
-SPECS = [
-    ("bw10_540", dict(kind="bandwidth", source="540", factor=0.4)),
-    ("bw50_540", dict(kind="bandwidth", source="540", factor=2.0)),
-    ("bw10_agentx", dict(kind="bandwidth", source="agentx-narrow", factor=0.4)),
-    ("arr_fast_540", dict(kind="arrival", source="540", factor=0.5)),
-    ("arr_slow_540", dict(kind="arrival", source="540", factor=2.0)),
-    ("arr_fast_mooncake", dict(kind="arrival", source="mooncake", factor=0.5)),
-    ("heavy_only", dict(kind="mix", source="408", classes=["A"])),
-    ("light_only", dict(kind="mix", source="540", classes=["B"])),
-    ("zero_read", dict(kind="mix", source="540", classes=["C"])),
-    ("bimodal", dict(kind="mix", source="408", classes=["A", "C"])),
-    ("workers2_408", dict(kind="workers", source="408", workers=2)),
-    ("workers8_540", dict(kind="workers", source="540", workers=8)),
-]
-BENCH = dict(
-    **{"408": "synthetic_abchalfb_408_8s_4_25GBps", "540": "synthetic_abclonghit_540_12s_4_25GBps",
-       "mooncake": "mooncake_head875_360_12s_4_25GBps", "agentx-narrow": "agentx_narrow_358_12s_4_25GBps",
-       "agentx-flex": "agentx_flex_358_12s_4_25GBps"})
-WINDOW = 12.0
+SPECS = list(STRESS_SPECS.items())
+BENCH = {key: spec["bench"] for key, spec in WORKLOADS.items()}
+WINDOW = MIX_WINDOW_S
 
 
 def read_rows(path):

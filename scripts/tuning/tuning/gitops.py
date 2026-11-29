@@ -12,7 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
-BRANCH = "lql_1125_tuning"
+BRANCH = "lql_1128_tuning"
 ROOT = "scripts/tuning"
 
 
@@ -54,9 +54,11 @@ def record_champion(daemon, cand_id):
         if (source / name).exists():
             shutil.copytree(source / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
     evidence = dict(id=cand_id, generation=cand["gen"], kind=cand["kind"], base_commit=daemon.state["base_commit"],
-                    score=cand.get("score"), results=cand.get("results"), stress=cand.get("stress"),
+                    score=cand.get("score"), results=cand.get("results"), results_ref=cand.get("results_ref"),
+                    results_factory=cand.get("results_factory"), stress=cand.get("stress"),
                     signature=cand.get("signature"), leave_one_out=cand.get("leave_one_out"),
-                    judge=cand.get("judge"), audit=cand.get("audit"), tier=cand.get("tier", 0), recorded=time.time())
+                    review=cand.get("review"), incumbent=cand.get("incumbent"), policy=cand.get("policy"),
+                    tier=cand.get("tier", 0), recorded=time.time())
     (dest / "evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     _git(repo, "add", "--", str(dest.relative_to(repo)).replace("\\", "/"))
     _git(repo, "commit", "-q", "-m", "TFS自动调优冠军 %s：第 %d 代，排序分 %s（基线提交 %s）"
@@ -95,7 +97,8 @@ def record_generation(daemon, generation):
 
 
 def champion_patch(daemon, cand_id):
-    """A ``patch -p1`` diff from the frozen base to the champion's overlay, plus its policy."""
+    """A ``patch -p1`` diff from the frozen base (the package with the stack and strategy patches
+    applied) to the champion's overlay, plus its policy."""
     cand = daemon.state["candidates"][cand_id]
     source = daemon.ws / "candidates" / cand_id
     pieces = []
@@ -113,15 +116,17 @@ def champion_patch(daemon, cand_id):
 
 
 RUNNER = r"""#!/usr/bin/env bash
-# Replay the TFS champion produced by the automatic tuning workflow.
-# Usage: bash scripts/tuning/champion/run_4w25_tuned.sh 408|540|mooncake|agentx-narrow|agentx-flex NEW_OUTPUT_DIR
-# Same environment variables as scripts/run_4w25.sh (DV_PYTHON, DYNAMO_PYTHON_DIR). The harness is built
-# by scripts/tuning/wsl/run_tuning.py, so the champion's overlay and policy are applied exactly as tuned.
+# Replay the strategy champion produced by the automatic tuning workflow.
+# Usage: bash scripts/tuning/champion/run_4w25_tuned.sh 408|540|synthetic720|synthetic770|agentx-mooncake540 NEW_OUTPUT_DIR
+# Same environment variables as scripts/run_4w25.sh (DV_PYTHON, DYNAMO_PYTHON_DIR). A policy with
+# launch.heavy_spread needs the Dynamo build that has the flag (run_tuning.py picks it). The harness is
+# built by scripts/tuning/wsl/run_tuning.py: stack.patch, the four strategy patches, then the champion's
+# overlay and policy, exactly as tuned.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ $# != 2 ]]; then
-    echo "Usage: bash scripts/tuning/champion/run_4w25_tuned.sh 408|540|mooncake|agentx-narrow|agentx-flex NEW_OUTPUT_DIR" >&2
+    echo "Usage: bash scripts/tuning/champion/run_4w25_tuned.sh 408|540|synthetic720|synthetic770|agentx-mooncake540 NEW_OUTPUT_DIR" >&2
     exit 2
 fi
 python=${DV_PYTHON:-$repo/dynamo_vllm_cpu_sim/.venv/bin/python}
@@ -133,9 +138,9 @@ out=$(cd "$2" && pwd)
 case "$1" in
     408) bench=synthetic_abchalfb_408_8s_4_25GBps ;;
     540) bench=synthetic_abclonghit_540_12s_4_25GBps ;;
-    mooncake) bench=mooncake_head875_360_12s_4_25GBps ;;
-    agentx-narrow) bench=agentx_narrow_358_12s_4_25GBps ;;
-    agentx-flex) bench=agentx_flex_358_12s_4_25GBps ;;
+    synthetic720) bench=mooncake_syntheticp625_720_35s_4_25GBps ;;
+    synthetic770) bench=mooncake_synthetictail_770_35s_4_25GBps ;;
+    agentx-mooncake540) bench=agentxmooncake_coldchat_540_50s_4_25GBps ;;
     *) echo "Unknown workload: $1" >&2; exit 2 ;;
 esac
 "$python" "$repo/scripts/tuning/wsl/run_tuning.py" --base-manifest "$out/base_manifest.json" > /dev/null
@@ -143,11 +148,13 @@ esac
 import json, os, sys
 out, repo, here, bench, server = sys.argv[1:6]
 evidence = json.load(open(here + "/evidence.json"))
+policy = json.load(open(here + "/policy.json")) if os.path.exists(here + "/policy.json") else None
+launch = (policy or {}).get("launch") or {}
 spec = dict(run_id="champion", bench=bench, bench_dir=repo + "/benchmark/" + bench, arm="candidate",
             out=out + "/run", workers=4, port_offset=0, max_tier=evidence.get("tier", 0), timeout_s=1500,
-            base_manifest=out + "/base_manifest.json", server=server, export_dir=None,
-            overlay=here + "/overlay" if os.path.isdir(here + "/overlay") else None,
-            policy=json.load(open(here + "/policy.json")) if os.path.exists(here + "/policy.json") else None)
+            base_manifest=out + "/base_manifest.json", server=server, export_dir=None, strategy=True,
+            heavy_spread=launch.get("heavy_spread") if launch.get("heavy_spread") in ("5", "10", "100") else None,
+            overlay=here + "/overlay" if os.path.isdir(here + "/overlay") else None, policy=policy)
 json.dump(spec, open(out + "/spec.json", "w"))
 SPEC
 "$python" "$repo/scripts/tuning/wsl/run_tuning.py" "$out/spec.json"

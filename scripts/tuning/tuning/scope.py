@@ -1,12 +1,19 @@
 """What a tuning candidate may change. Shared by the Windows orchestrator and the WSL runner.
 
 Tier 1 is open from the start. Tier 2 opens in order while the search stalls
-(docs/TFS自动调优工作流设计-20261125.md, section 2). Paths are relative to the
-package root ``dynamo_vllm_cpu_sim/``. Everything not listed here is frozen for
-candidates: storage and compute models, the client, the checkers, the runner.
+(docs/TFS自动调优工作流设计-20261125.md, section 2; docs/新策略自动调优任务说明-20261128.md,
+section 3.2). Paths are relative to the frozen base of the workspace: the package
+``dynamo_vllm_cpu_sim/`` with the stack patch and the four strategy patches applied. Everything
+not listed here is frozen for candidates: storage and compute models, the client, the checkers,
+the runner, and the three scripts the strategy patches touch (check_read_admission.py,
+run_tfs_stack.py, stack_vllm_worker.py).
 """
 
+from .config import PARAMS
+
 PACKAGE = "dynamo_vllm_cpu_sim"
+
+PARAM_RANGE = {key: spec["range"] for key, spec in PARAMS.items()}
 
 # Functions whose body a candidate must leave byte-for-byte identical to the base.
 # scheduler_admission patches the pinned vLLM scheduler through them; editing the
@@ -44,7 +51,7 @@ TIER1_FILES = frozenset({
     "sim/stack/async_score.py",
 })
 TIER1_NEW_PREFIXES = ("sim/stack/policy/",)
-TIER1_POLICY_KEYS = frozenset({"admission", "routing_accounting", "request_profile"})
+TIER1_POLICY_KEYS = frozenset({"admission", "routing_accounting", "request_profile", "launch"})
 
 TIER2 = {
     1: dict(
@@ -58,11 +65,11 @@ TIER2 = {
         policy_keys=frozenset({"request_ordering", "policy"}),
     ),
     3: dict(
-        name="路由评分的 Rust 侧",
-        files=frozenset({
-            "patched/weighted_routing/pending_score.rs",
-            "patched/weighted_routing/apply_patch.py",
-        }),
+        # The Rust side of the router score and of the heavy-read spread:
+        # source_dev/dynamo/lib/kv-router/src/pending_score.rs and scheduling/selector.rs. They are
+        # outside the package and the runner does not rebuild Dynamo, so no path is open here.
+        name="路由评分与重读分散的 Rust 侧",
+        files=frozenset(),
         policy_keys=frozenset(),
     ),
 }
@@ -118,6 +125,22 @@ def check_policy(policy, max_tier):
     return sorted(k for k in policy if k not in keys)
 
 
+def check_launch(policy):
+    """Issues in the launch flags of a policy (section 3.1: only --heavy-spread, four values)."""
+    launch = policy.get("launch")
+    if launch is None:
+        return []
+    if not isinstance(launch, dict):
+        return ["policy.launch 必须是对象"]
+    bad = sorted(k for k in launch if k != "heavy_spread")
+    if bad:
+        return ["policy.launch 里有范围之外的键：%s" % bad]
+    value = launch.get("heavy_spread")
+    if value not in PARAM_RANGE["launch.heavy_spread"]:
+        return ["policy.launch.heavy_spread 只能是 off、5、10、100（字符串），现在是 %r" % (value,)]
+    return []
+
+
 # Tokens a candidate's added lines must not contain. They would let a policy read
 # the workload's identity, touch files, or start processes. A line ending in
 # ``# tuning-allow: <reason>`` is exempt and goes to the red team for review.
@@ -125,7 +148,7 @@ FORBIDDEN_TOKENS = (
     "class_id", "subprocess", "os.system", "shutil", "ctypes", "__import__", "eval(", "exec(",
     "os.environ", "sys.argv", "open(", "read_text(", "json.load", "Path(",
     "trace.jsonl", "requests.csv", "manifest", "benchmark",
-    "abchalfb", "abclonghit", "head875", "agentx", "mooncake", "synthetic_",
+    "abchalfb", "abclonghit", "head875", "agentx", "mooncake", "coldchat", "p625", "synthetic_", "synthetictail",
 )
 ALLOW_MARKER = "tuning-allow:"
 

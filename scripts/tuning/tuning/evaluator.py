@@ -142,3 +142,61 @@ def control_ok(reference, value_ttft, value_makespan, z=3.0):
         if ref["sd"] > 0 and abs(value - ref["mean"]) > z * ref["sd"]:
             out.append(name)
     return out
+
+
+# ---------------------------------------------------------------- level 1 (docs/新策略自动调优任务说明, section 4)
+
+def relative_sd(values):
+    """Sample standard deviation over the mean. 0 for fewer than two values or a zero mean."""
+    row = stats(values)
+    return row["sd"] / row["mean"] if len(values) >= 2 and row["mean"] else 0.0
+
+
+def noise_bands(series_by_arm, floor):
+    """{workload: {'ttft': band, 'makespan': band}}.
+
+    The noise band of a workload and metric is the largest relative sd seen in the reference arms'
+    repeated runs (the light baseline and the factory arms), never below ``floor``.
+    ``series_by_arm``: {arm: {workload: {'ttft': [..], 'makespan': [..]}}}.
+    """
+    bands = {}
+    for series in series_by_arm.values():
+        for workload, row in series.items():
+            out = bands.setdefault(workload, {})
+            for metric in ("ttft", "makespan"):
+                if len(row.get(metric) or []) >= 2:
+                    out[metric] = max(out.get(metric, 0.0), relative_sd(row[metric]))
+    return {workload: {metric: max(value, floor) for metric, value in row.items()} for workload, row in bands.items()}
+
+
+def clearly_worse(results, bands):
+    """Workloads where one metric is worse than the reference by more than its band (level 1).
+
+    ``bands``: {workload: {'ttft': band, 'makespan': band}}, already multiplied by the level-1 factor.
+    """
+    out = []
+    for workload, row in results.items():
+        for metric, label in (("ttft", "平均 TTFT"), ("makespan", "完成时间")):
+            band = (bands.get(workload) or {}).get(metric)
+            if band is not None and -row[metric] > band:
+                out.append("%s 的%s低了 %.1f%%（噪声带 %.1f%%）" % (workload, label, -100 * row[metric], 100 * band))
+    return out
+
+
+def regressing(results):
+    """Workloads where a metric is worse than the reference beyond noise."""
+    return sorted(workload for workload, row in results.items() if row["regresses"])
+
+
+def both_better(results):
+    """(ok, why): both metrics improve on average, and nothing regresses anywhere (goal 1)."""
+    if not results:
+        return False, "没有可用结果"
+    ttft = _mean([row["ttft"] for row in results.values()])
+    makespan = _mean([row["makespan"] for row in results.values()])
+    if ttft <= 0 or makespan <= 0:
+        return False, "相对默认策略，平均 TTFT 改进 %.1f%%，完成时间改进 %.1f%%，方向不全对" % (100 * ttft, 100 * makespan)
+    bad = regressing(results)
+    if bad:
+        return False, "相对默认策略有超出噪声的回退：%s" % "、".join(bad)
+    return True, "通过"

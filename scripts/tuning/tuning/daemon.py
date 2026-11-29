@@ -23,10 +23,13 @@ POLL_S = 5
 PORT_FILES = ["scripts/benchmark_runtime.py", "scripts/run_tfs_stack.py",
               "scripts/validate_prefill_integration.py", "sim/stack/admission_service.py"]
 STRESS_ROOT = wsl.WSL_ROOT + "/stress"
-INFRA_TAGS = ("baseline", "control", "probe", "stress_baseline", "final")
+INFRA_TAGS = ("baseline", "control", "probe", "factory", "stress_baseline", "final")
 WSL_REASONS = ("host_out_of_memory", "wsl_unavailable", "not_launched", "timed out", "wsl_low")
 CANDIDATE_TAGS = ("smoke", "screen", "confirm", "attack", "final")
 RESTART_EXIT = 3   # a planned restart: the supervisor starts the daemon again a minute later
+# The Dynamo build with the heavy-read spread (--heavy-spread); the plain build is run_tuning.py's default.
+HEAVY_SPREAD_SERVER = "~/.cache/dynamo-server-sim/build-heavy-spread/python"
+STRATEGY_PATCHES = ("bandwidth_central", "bandwidth_scheduler", "snapshot_central", "snapshot_scheduler")
 
 
 def queued_key(tag, workload):
@@ -55,6 +58,7 @@ FRAME = re.compile(r'File "(?P<path>[^"]+)", line (?P<line>\d+), in (?P<func>\w+
 
 
 STRESS_BASELINE_RUNS = 3
+TFS_REFERENCE_FAILURES = 2   # plain TFS fails on workloads with more ledger events than the ingress keeps
 
 
 def now():
@@ -65,17 +69,15 @@ def iso(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
 
 
-def model_family(models, role):
+def model_family(models):
     """The family of the models a task really ran on: 'glm', or the other family's name.
 
     ``models`` is what ``llm.session_models`` read from opencode: {"<provider>/<id>#<variant>": messages}.
     The provider is the user's gateway and is called "kimi" for every model it carries, GLM included, so
-    only the model id decides. Without a record the role's label stands, and the task is marked unverified.
+    only the model id decides. Without a record the task is marked unverified and counted as GLM.
     """
     names = [key.split("#")[0].rsplit("/", 1)[-1].lower() for key in (models or {})]
-    if not names:
-        return "kimi" if role in config.NON_GLM_ROLES else "glm"
-    if all("glm" in name for name in names):
+    if not names or all("glm" in name for name in names):
         return "glm"
     other = next(name for name in names if "glm" not in name)
     return other.split("-")[0].split(".")[0] or "other"
@@ -91,23 +93,28 @@ def frozen_hashes():
 
 def initial_state(base_commit):
     return dict(
-        version=1, created=now(), base_commit=base_commit, frozen=frozen_hashes(),
+        version=2, created=now(), base_commit=base_commit, frozen=frozen_hashes(),
         phase="stage0", resume_phase="stage0", needs_human="",
-        parallel=1, stage0=dict(step="baseline", level_tested=1, armed=False),
+        parallel=1, stage0=dict(step="baseline", queued=False), capabilities=sorted(("bandwidth", "snapshot")),
         queue=[], active={}, run_seq=0, runs_total=0, runs_ok=0, runs_failed=0, light_failed_streak=0,
-        since_control=0, drift_strikes=0, baseline={}, stress_baseline={}, stress={},
-        candidates={}, champion=None, champion_history=[], gen=dict(n=0, step="open"),
-        map={}, ladder=0, stagnation=0, tasks={},
-        meta=dict(lessons_md="", hypotheses=[], proposer_hints="", redteam_hints="",
-                  allocation=dict(llm=2, param=2), session=None, amendments=[]),
-        tokens={}, crossval=dict(gen=0, used=0), env={}, alerts=[], final={}, dashboard={},
-        runs_by_kind=dict(llm=0, param=0))
+        since_control=0, drift_strikes=0, baseline={}, tfs_unavailable={}, factory={}, factory_missing=[],
+        stress_baseline={}, stress={}, noise_bands={}, candidates={}, champion=None, champion_history=[],
+        gen=dict(n=0, step="open"), map={}, ladder=0, stagnation=0, stall=0, gateway_failures=0, tasks={},
+        meta=dict(lessons_md="", hypotheses=[], proposer_hints="", review_notes=[], session=None, amendments=[]),
+        tokens={}, env={}, alerts=[], final={}, dashboard={}, runs_by_kind=dict(llm=0, param=0))
 
 
 def open_tier(state):
     """Highest tier-2 scope tier currently open, from the ladder rung (section 2)."""
     rung = int(state.get("ladder") or 0)
     return max([tier for tier, at in config.TIER2_RUNG.items() if rung >= at] or [0])
+
+
+def launch_of(policy):
+    """The --heavy-spread value a policy asks for: "off", "5", "10", "100" or None when it says nothing."""
+    launch = (policy or {}).get("launch")
+    value = launch.get("heavy_spread") if isinstance(launch, dict) else None
+    return value if value in ("5", "10", "100") else None
 
 
 class Daemon:
@@ -146,6 +153,8 @@ class Daemon:
         control = self.ws / "control"
         if (control / "STOP").exists():
             return "stop"
+        if (control / "RESUME").exists():
+            return "resume"
         if (control / "PAUSE").exists():
             return "pause"
         return "go"
@@ -154,11 +163,44 @@ class Daemon:
         self.state["alerts"] = (self.state.get("alerts") or [])[-19:] + [dict(at=iso(now()), text=text, level=level)]
 
     def needs_human(self, reason):
-        self.state.update(phase="needs_human", needs_human=reason)
+        """Suspend for something only a person can settle. ``control resume`` (the 继续 script) returns
+        to the phase that was interrupted."""
+        self.state.update(phase="needs_human", needs_human=reason, needs_human_phase=self.state.get("phase"),
+                          needs_human_at=iso(now()))
         self.log("needs_human", reason=reason)
         (self.ws / "NEEDS_HUMAN.md").write_text(
-            "# 需要人工处理\n\n时间：%s\n\n原因：%s\n\n处理后：删除本文件和 control/PAUSE，再双击「继续」。\n"
-            % (iso(now()), reason), encoding="utf-8")
+            "# 需要人工处理\n\n时间：%s\n\n原因：%s\n\n处理后：双击「继续」，或运行 `python tune.py control resume`。"
+            "它会让守护进程回到中断前的阶段。要停下来的话双击「停止并收尾」。\n" % (iso(now()), reason), encoding="utf-8")
+
+    def take_resume(self):
+        """Leave ``needs_human``, or a pause, when ``control/RESUME`` stands there. True when it did.
+
+        This is the only way out of needs_human. It used not to exist: the daemon only answered "go" in
+        the paused state, ignored the file its notice told the user to delete, and stood still until it
+        was killed (the third defect of the previous run).
+        """
+        path = self.ws / "control" / "RESUME"
+        if not path.exists():
+            return False
+        path.unlink(missing_ok=True)
+        phase = self.state["phase"]
+        if phase == "needs_human":
+            back = self.state.get("needs_human_phase")
+            if back not in ("stage0", "run", "paused", "stopping"):
+                back = "run"
+            self.alert("已从「需要人工处理」恢复：%s" % self.state.get("needs_human", ""))
+            if back != "paused":
+                self.state["resume_phase"] = back
+            self.state.update(phase=back, needs_human="", gateway_failures=0)
+            self.state.pop("needs_human_phase", None)
+            (self.ws / "NEEDS_HUMAN.md").unlink(missing_ok=True)
+            self.log("resumed_from_needs_human", phase=back)
+            return True
+        if phase == "paused":
+            self.state["phase"] = self.state.get("resume_phase") or "run"
+            self.log("resumed", phase=self.state["phase"])
+            return True
+        return False
 
     def verify_frozen(self):
         """Section 11. Refuse to evaluate anything if a frozen file changed since start-up."""
@@ -233,7 +275,9 @@ class Daemon:
                 phase = self.state["phase"]
                 if phase == "stopped":
                     break
-                if command == "pause" and phase not in ("paused", "stopping", "stopped", "needs_human"):
+                if command == "resume":
+                    self.take_resume()
+                elif command == "pause" and phase not in ("paused", "stopping", "stopped", "needs_human"):
                     self.state.update(resume_phase=phase, phase="paused")
                     self.log("paused", phase=phase)
                 elif command == "go" and phase == "paused":
@@ -327,7 +371,7 @@ class Daemon:
             # the model the role was supposed to get. opencode's own default is not a GLM model.
             models = outcome.get("models")
             record["models"] = models
-            family = model_family(models, role)
+            family = model_family(models)
             bucket = self.state["tokens"].setdefault(family, dict(input=0, output=0, reasoning=0, calls=0))
             for key in ("input", "output", "reasoning"):
                 bucket[key] += (outcome.get("tokens") or {}).get(key, 0)
@@ -480,8 +524,13 @@ class Daemon:
     # ------------------------------------------------------------ run queue
 
     def new_run(self, workload, arm, tag, cand=None, gen=0, stress=None, workers=4, overlay=None,
-                policy=None, max_tier=0, exclusive=False, group=None, timeout_s=1500):
-        """Queue one replay. Returns the run id; the launch happens in pump_runs."""
+                policy=None, max_tier=0, exclusive=False, group=None, timeout_s=1500, strategy=None):
+        """Queue one replay. Returns the run id; the launch happens in pump_runs.
+
+        ``strategy`` says whether the harness carries the four strategy patches. Candidates and the
+        factory arms always do; light and plain TFS are the entry's own arms. The runner picks the Dynamo
+        build with the heavy-read spread when the policy's launch section asks for one.
+        """
         self.state["run_seq"] += 1
         run_id = "r%05d" % self.state["run_seq"]
         folder = self.ws / "runs" / run_id
@@ -498,7 +547,9 @@ class Daemon:
             run_id=run_id, arm=arm, out="%s/runs/%s" % (wsl.WSL_ROOT, run_id), export_dir=wsl.to_wsl(folder),
             base_manifest=wsl.BASE_MANIFEST, port_files=PORT_FILES, port_offset=0, workers=int(workers),
             max_tier=int(max_tier), timeout_s=int(timeout_s), overlay=wsl.to_wsl(overlay) if overlay else None,
-            policy=policy or None)
+            policy=policy or None,
+            strategy=bool(strategy if strategy is not None else (arm == "candidate" or tag == "factory")),
+            heavy_spread=launch_of(policy))
         spec["remote"] = remote
         write_json(folder / "spec.json", spec)
         self.state["queue"].append(run_id)
@@ -508,6 +559,23 @@ class Daemon:
             self.state["runs_by_kind"][kind if kind in ("llm", "param") else "llm"] += 1
         self.log("run_queued", run=run_id, workload=workload, arm=arm, tag=tag, cand=cand)
         return run_id
+
+    def capabilities(self):
+        return frozenset(self.state.get("capabilities") or ("bandwidth", "snapshot"))
+
+    def drop_tfs_reference(self, workload, reason):
+        """Plain TFS cannot finish on this workload (the ingress keeps the last 10000 ledger events and the
+        checker needs the first ones). Stop asking for it; the reference is not needed for anything."""
+        self.state.setdefault("tfs_unavailable", {})[workload] = reason
+        drop = []
+        for run_id in list(self.state["queue"]):
+            spec = read_json(self.ws / "runs" / run_id / "spec.json")
+            if spec["arm"] == "tfs" and spec["tag"] == "baseline" and spec["workload"] == workload:
+                self.state["queue"].remove(run_id)
+                self.state["runs_total"] -= 1
+                drop.append(run_id)
+        self.alert("普通 TFS 在 %s 上跑不出有效轮次，不再测它：%s" % (config.WORKLOADS[workload]["title"], reason[:200]), level="warn")
+        self.log("tfs_reference_dropped", workload=workload, reason=reason[:300], dropped=drop)
 
     def pump_runs(self):
         """Collect what finished, then launch what may run now."""
@@ -536,7 +604,7 @@ class Daemon:
             launch, exclusive = [queue[0]], bool(spec.get("exclusive"))
             if spec.get("group"):
                 launch = [rid for rid in queue
-                          if (read_json(self.ws / "runs" / rid / "spec.json").get("group") == spec["group"])][:config.PARALLEL_MAX]
+                          if (read_json(self.ws / "runs" / rid / "spec.json").get("group") == spec["group"])][:config.PARALLEL]
             level = int(state.get("parallel") or 1)
             if exclusive and active:
                 return
@@ -604,18 +672,27 @@ class Daemon:
             key = queued_key(spec["tag"], spec["workload"])
             cand.setdefault("queued", {})[key] = max(0, cand["queued"].get(key, 0) - 1)
         if not done:
-            if spec["arm"] == "light" and spec["tag"] in INFRA_TAGS:
-                state["light_failed_streak"] += 1
-                # Baseline and stress runs are the reference for everything: replace a lost one, twice at most.
-                key = "%s|%s|%s" % (spec["tag"], spec["workload"], spec.get("stress"))
+            if spec["tag"] in INFRA_TAGS:
+                if spec["arm"] == "light":
+                    state["light_failed_streak"] += 1
+                    if state["light_failed_streak"] >= 10:
+                        self.needs_human("连续 10 轮默认策略运行失败：%s" % failure_reason(result)[:400])
+                # Baselines, factory arms and stress runs are the reference for everything: replace a lost
+                # one, twice at most.
+                key = "%s|%s|%s|%s" % (spec["tag"], spec["arm"], spec["workload"], spec.get("stress"))
                 retries = state.setdefault("infra_retry", {})
                 retries[key] = retries.get(key, 0) + 1
+                if spec["arm"] == "tfs" and spec["tag"] == "baseline":
+                    fails = state.setdefault("tfs_fail", {})
+                    fails[spec["workload"]] = fails.get(spec["workload"], 0) + 1
+                    if fails[spec["workload"]] >= TFS_REFERENCE_FAILURES:
+                        self.drop_tfs_reference(spec["workload"], failure_reason(result))
+                        return
                 if retries[key] <= 2 and spec["tag"] != "control":
-                    self.new_run(spec["workload"], "light", spec["tag"], gen=spec.get("gen", 0), stress=spec.get("stress"),
+                    self.new_run(spec["workload"], spec["arm"], spec["tag"], gen=spec.get("gen", 0), stress=spec.get("stress"),
                                  workers=spec["remote"].get("workers", 4), exclusive=spec.get("exclusive", False),
-                                 group=spec.get("group"))
-                if state["light_failed_streak"] >= 10:
-                    self.needs_human("连续 10 轮默认策略运行失败：%s" % failure_reason(result)[:400])
+                                 group=spec.get("group"), policy=spec["remote"].get("policy"),
+                                 strategy=spec["remote"].get("strategy"), timeout_s=spec.get("timeout_s", 1500))
             elif cand is not None:
                 name = "%s|%s" % (spec["tag"], spec["workload"])
                 cand["fail"][name] = cand.get("fail", {}).get(name, 0) + 1
@@ -632,6 +709,12 @@ class Daemon:
             bucket["ttft"].append(summary["mean_ttft_s"])
             bucket["makespan"].append(summary["makespan_s"])
             bucket["runs"].append(run_id)
+        elif spec["tag"] == "factory":
+            data = state["factory"].setdefault(spec["arm"], {}).setdefault(
+                spec["workload"], dict(ttft=[], makespan=[], runs=[]))
+            data["ttft"].append(summary["mean_ttft_s"])
+            data["makespan"].append(summary["makespan_s"])
+            data["runs"].append(run_id)
         elif spec["tag"] == "stress_baseline":
             light = state["stress_baseline"].setdefault(spec["stress"], dict(light=dict(ttft=[], makespan=[], runs=[])))["light"]
             light["ttft"].append(summary["mean_ttft_s"])
@@ -664,7 +747,8 @@ class Daemon:
                      stress=spec.get("stress"), workers=spec["remote"].get("workers", 4),
                      overlay=folder / "overlay" if (folder / "overlay").exists() else None,
                      policy=spec["remote"].get("policy"), max_tier=spec["remote"].get("max_tier", 0),
-                     exclusive=spec.get("exclusive", False), group=spec.get("group"))
+                     exclusive=spec.get("exclusive", False), group=spec.get("group"),
+                     strategy=spec["remote"].get("strategy"), timeout_s=spec.get("timeout_s", 1500))
 
     def check_control(self, workload, ttft, makespan):
         light = self.state["baseline"].get(workload, {}).get("light")
@@ -692,42 +776,60 @@ class Daemon:
     # ------------------------------------------------------------ stage 0
 
     def stage0(self):
-        from .report import write_baseline_digest, write_bounds
+        """Baselines, the factory arms, the stress suite, the noise bands
+        (docs/新策略自动调优任务说明-20261128.md, section 8).
+
+        Rounds of every workload follow each other, so that a slow drift of the machine does not land
+        on one workload or one arm. Replays are measured one at a time; there are no parallel probes.
+        """
+        import copy
+        from .report import params_markdown, write_baseline_digest, write_bounds, write_factory_digest
         state, step = self.state, self.state["stage0"]
-        # Each phase owns one flag. An earlier version reused ``armed`` for the baseline and the
-        # probes, so a state written by it arrives here flagged as armed without a level.
-        if step["step"] == "parallel" and "level" not in step:
-            step["armed"] = False
         if step["step"] == "baseline":
             if not step.get("queued"):
-                for arm, count in (("light", config.BASELINE_LIGHT_RUNS), ("tfs", config.BASELINE_TFS_RUNS)):
-                    for index in range(count):
-                        for workload in config.WORKLOADS:
-                            self.new_run(workload, arm, "baseline")
+                for index in range(max(config.BASELINE_LIGHT_RUNS, config.BASELINE_TFS_RUNS)):
+                    for workload in config.WORKLOADS:
+                        if index < config.BASELINE_LIGHT_RUNS:
+                            self.new_run(workload, "light", "baseline")
+                        if index < config.BASELINE_TFS_RUNS and workload not in state.get("tfs_unavailable", {}):
+                            self.new_run(workload, "tfs", "baseline")
                 step["queued"] = True
                 self.log("stage0_baseline_queued", light=config.BASELINE_LIGHT_RUNS, tfs=config.BASELINE_TFS_RUNS)
-            enough = all(len(state["baseline"].get(w, {}).get("light", {}).get("ttft", [])) >= 5 for w in config.WORKLOADS)
+            enough = all(len(state["baseline"].get(w, {}).get("light", {}).get("ttft", [])) >= config.BASELINE_LIGHT_RUNS
+                         for w in config.WORKLOADS)
             if enough and not self.busy():
-                step["step"] = "parallel"
+                step["step"] = "factory"
             return
-        if step["step"] == "parallel":
-            if not step.get("armed"):
-                if step["level_tested"] >= config.PARALLEL_MAX:
-                    self.decide_parallel()
-                    return
-                level = step["level_tested"] + 1
-                # Two groups per level, and every core workload in each: the level is only as good as the
-                # workload that reacts most to a neighbour, and that is not known before the probes run.
-                for index in range(2):
-                    for workload in config.WORKLOADS:
-                        for slot in range(level):
-                            self.new_run(workload, "light", "probe", group="probe%d_%d_%s" % (level, index, workload))
-                step.update(armed=True, level=level)
-                self.log("stage0_parallel_probe", level=level)
-                return
+        if step["step"] == "factory":
+            if not step.get("capabilities_checked"):
+                step["capabilities_checked"] = True
+                if wsl.heavy_spread_available():
+                    state["capabilities"] = sorted(set(state.get("capabilities") or []) | {"heavy_spread"})
+                self.log("capabilities", capabilities=state["capabilities"])
+            if not step.get("queued"):
+                for arm, spec in config.FACTORY_ARMS.items():
+                    if spec.get("needs") and spec["needs"] not in self.capabilities():
+                        continue
+                    policy = copy.deepcopy(spec["policy"])
+                    if spec.get("heavy_spread"):
+                        policy["launch"] = dict(heavy_spread=spec["heavy_spread"])
+                    for _ in range(config.FACTORY_RUNS):
+                        for workload in config.WORKLOADS:
+                            self.new_run(workload, arm, "factory", policy=policy)
+                step["queued"] = True
+                self.log("stage0_factory_queued", runs=config.FACTORY_RUNS)
             if self.busy():
                 return
-            step.update(armed=False, level_tested=step["level"])
+            state["factory_missing"] = []
+            for arm, spec in config.FACTORY_ARMS.items():
+                if spec.get("needs") and spec["needs"] not in self.capabilities():
+                    state["factory_missing"].append(dict(arm=arm, why="本机没有带重读分散的 Dynamo 构建"))
+                    continue
+                short = [config.WORKLOADS[w]["title"] for w in config.WORKLOADS
+                         if len((state["factory"].get(arm, {}).get(w, {}).get("ttft") or [])) < 2]
+                if short:
+                    state["factory_missing"].append(dict(arm=arm, why="这些负载上没有足够的有效轮次：%s" % "、".join(short)))
+            step["step"] = "stress"
             return
         if step["step"] == "stress":
             if not step.get("built"):
@@ -751,50 +853,11 @@ class Daemon:
         if step["step"] == "bounds":
             write_bounds(self)
             write_baseline_digest(self)
+            write_factory_digest(self)
+            (self.ws / "digest" / "params.md").write_text(params_markdown(self.capabilities()), encoding="utf-8")
             state.update(phase="run", gen=dict(n=0, step="open"))
-            self.log("stage0_done", parallel=state["parallel"], stress_built=state["stress"].get("built", False))
-
-    def decide_parallel(self):
-        """Replays may share the host up to the largest probe level that looks like the sequential baseline.
-
-        A level counts only when every workload accepts it. One workload that reacts to a neighbour is
-        enough to refuse it: every candidate would then be measured slower than the serial baseline on
-        that workload (measured 2026-11-26: level 2 read 7.7% slower in TTFT and 3.1% in makespan on 408,
-        nothing on mooncake and AgentX, 1.3% on 540). A level above a refused one is not usable either.
-        """
-        chosen, report = 1, []
-        for level in range(2, config.PARALLEL_MAX + 1):
-            runs = {}
-            for path in sorted((self.ws / "runs").glob("r*/spec.json")):
-                spec = read_json(path)
-                if spec.get("tag") == "probe" and str(spec.get("group", "")).startswith("probe%d_" % level):
-                    result_path = path.parent / "result.json"
-                    if result_path.exists() and read_json(result_path).get("status") == "done":
-                        runs.setdefault(spec.get("workload"), []).append(read_json(result_path)["summary"])
-            rows, ok = [], chosen == level - 1
-            for workload in config.WORKLOADS:
-                items = runs.get(workload, [])
-                row = dict(workload=workload, runs=len(items))
-                if len(items) < 2:
-                    row.update(accepted=False, why="样本不足或运行失败")
-                else:
-                    light = self.state["baseline"][workload]["light"]
-                    ref_t, ref_m = evaluator.stats(light["ttft"]), evaluator.stats(light["makespan"])
-                    t = evaluator.stats([r["mean_ttft_s"] for r in items])
-                    m = evaluator.stats([r["makespan_s"] for r in items])
-                    row.update(
-                        ttft=t["mean"], makespan=m["mean"],
-                        accepted=(abs(t["mean"] - ref_t["mean"]) <= 0.025 * ref_t["mean"]
-                                  and abs(m["mean"] - ref_m["mean"]) <= 0.025 * ref_m["mean"]
-                                  and t["sd"] <= 2 * max(ref_t["sd"], 1e-6) and m["sd"] <= 2 * max(ref_m["sd"], 1e-6)))
-                ok = ok and row["accepted"]
-                rows.append(row)
-            report.append(dict(level=level, accepted=ok, workloads=rows))
-            if ok:
-                chosen = level
-        self.state["parallel"] = chosen
-        self.state["stage0"].update(step="stress", parallel_report=report)
-        self.log("stage0_parallel_decided", parallel=chosen, report=report)
+            self.log("stage0_done", capabilities=sorted(self.capabilities()), stress_built=state["stress"].get("built", False),
+                     factory_missing=state["factory_missing"], tfs_unavailable=sorted(state.get("tfs_unavailable", {})))
 
     def build_stress(self):
         with self._wsl_lock:

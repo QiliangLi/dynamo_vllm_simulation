@@ -235,8 +235,12 @@ def digest(run, bench_dir, summary):
          for row in storage["layer_read_history"]], link)
     fine = 0.01
     delivered = {}
+    first_layer = []
     for row in storage["layer_read_history"]:
         width = max(row["completed_s"] - row["submitted_s"], 1e-9)
+        # The first layer's read is the wait a request sees before any compute of its own.
+        if row.get("layer") == 0:
+            first_layer.append(width)
         for i in range(int(row["submitted_s"] / fine), int(row["completed_s"] / fine) + 1):
             lo, hi = max(row["submitted_s"], i * fine), min(row["completed_s"], (i + 1) * fine)
             if hi > lo:
@@ -266,6 +270,13 @@ def digest(run, bench_dir, summary):
                      blocked_total_s=sum(waits), blocked_max_s=max(waits, default=0.0)),
         waits=dict(admission_mean_s=check["central_wait_mean_s"], admission_max_s=check["central_wait_max_s"]),
         admission_events=admission_events(run, final),
+        # Diagnostics of docs/新策略自动调优任务说明 section 4: TTFT of light and heavy reads apart,
+        # and the wait of every request's first layer read.
+        ttft_by_kind=dict(
+            light=statistics.mean([item["ttft"] for item in items if not item["heavy"]]) if any(not item["heavy"] for item in items) else 0.0,
+            heavy=statistics.mean([item["ttft"] for item in items if item["heavy"]]) if any(item["heavy"] for item in items) else 0.0,
+            light_n=sum(1 for item in items if not item["heavy"]), heavy_n=sum(1 for item in items if item["heavy"])),
+        first_layer_wait_mean_s=statistics.mean(first_layer) if first_layer else 0.0,
         pressure_GBs=dict(zero_read_share=1 - len(positive) / len(items),
                           min=positive[0] if positive else 0.0,
                           median=statistics.median(positive) if positive else 0.0,

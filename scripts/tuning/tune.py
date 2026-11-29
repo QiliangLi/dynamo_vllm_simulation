@@ -1,17 +1,20 @@
 #!/usr/bin/env python
-"""Entry point of the TFS tuning workflow.
+"""Entry point of the strategy tuning workflow (docs/新策略自动调优任务说明-20261128.md).
 
-  python tune.py init --workspace D:\\Coding\\tfs-tuning [--repo PATH] [--skip-wsl]
+  python tune.py init --workspace D:\\Coding\\tfs-tuning-1128 [--repo PATH] [--skip-wsl]
   python tune.py daemon            run the orchestrator; returns only after a STOP
   python tune.py status            one screen of text
   python tune.py control pause | resume | stop | unfreeze | restart
-                                    unfreeze: register changed frozen files; restart: reload the deployed code.
-                                    The daemon does both itself at the first moment no model task runs.
+                                    resume: also leaves the "needs human" state and returns to the phase
+                                    it interrupted. unfreeze: register changed frozen files; restart:
+                                    reload the deployed code. The daemon does those two itself at the first
+                                    moment no model task runs.
   python tune.py gate CANDIDATE    (agents) the static gate, offline
   python tune.py test CANDIDATE    (agents) run a candidate's unit tests in WSL
   python tune.py smoke CANDIDATE WORKLOAD   (agents) ask for one replay and wait for it
 
-The default workspace is the directory holding this file.
+The default workspace is the directory holding this file. The daemon commits its generation summaries
+in a worktree of BRANCH; the user's checkout keeps its own branch.
 """
 import argparse
 import hashlib
@@ -31,15 +34,26 @@ sys.path.insert(0, str(HERE))
 from tuning import config, daemon as core, gates, report, roles, wsl  # noqa: E402
 from tuning.store import Store, read_json, write_json  # noqa: E402
 
-BRANCH = "lql_1125_tuning"
+# The daemon commits generation summaries and champions in its own worktree of this branch; the user's
+# checkout keeps lql_1128_opt (docs/新策略自动调优任务说明-20261128.md, P8).
+BRANCH = "lql_1128_tuning"
+# What the workspace freezes under base/: the package sources the candidates may change, the entry and
+# its patches, the workflow's own WSL side, and the two design documents.
 BASE_PATHS = ["dynamo_vllm_cpu_sim/sim", "dynamo_vllm_cpu_sim/scripts", "dynamo_vllm_cpu_sim/patched",
               "dynamo_vllm_cpu_sim/minimax_prefill", "scripts/four_worker", "scripts/run_4w25.sh",
-              "scripts/tuning/wsl", "scripts/tuning/tuning", "docs/TFS自动调优工作流设计-20261125.md"]
+              "scripts/tuning/wsl", "scripts/tuning/tuning", "docs/TFS自动调优工作流设计-20261125.md",
+              "docs/新策略自动调优任务说明-20261128.md", "docs/四实例TFS策略入口.md"]
+# The patches run_4w25.sh puts on a strategy harness, applied to base/ so that a candidate's overlay is
+# a diff against the code it really runs on.
+BASE_PATCHES = ["stack.patch", "bandwidth_central.patch", "bandwidth_scheduler.patch",
+                "snapshot_central.patch", "snapshot_scheduler.patch"]
 IGNORE = """runs/
 candidates/
 digest/gen_*/
 digest/baseline.md
 digest/champion.md
+digest/factory.md
+digest/params.md
 tasks/
 meta/
 reviews/
@@ -125,17 +139,70 @@ def write_controls(ws, pythonw):
         write_cmd(ws / name, '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\nif not exist control mkdir control\r\n'
                    'type nul > control\\%s\r\necho 已记录：%s\r\ntimeout /t 3 >nul\r\n' % (action, action))
     write_cmd(ws / "继续.cmd", '@echo off\r\nchcp 65001 >nul\r\ncd /d "%%~dp0"\r\n'
+               'if not exist control mkdir control\r\n'
                'if exist control\\PAUSE del control\\PAUSE\r\n'
-               'if exist NEEDS_HUMAN.md del NEEDS_HUMAN.md\r\n'
-               'if exist control\\STOP del control\\STOP\r\n'
-               'echo 已继续。守护进程每 5 秒检查一次。\r\ntimeout /t 3 >nul\r\n')
+               'type nul > control\\RESUME\r\n'
+               'echo 已继续。守护进程每 5 秒检查一次；需要人工处理的状态也由它退出。\r\ntimeout /t 3 >nul\r\n')
     write_cmd(ws / "启动看板.cmd", '@echo off\r\ncd /d "%%~dp0"\r\nstart "" "dashboard\\index.html"\r\n')
+
+
+def patch_base(base):
+    """Apply the entry's patches to base/ with the local patch. True when every one applied cleanly."""
+    exe = shutil.which("patch")
+    if not exe:
+        return False
+    package = base / "dynamo_vllm_cpu_sim"
+    for name in BASE_PATCHES:
+        with open(base / "scripts" / "four_worker" / name, "rb") as stream:
+            result = subprocess.run([exe, "-s", "--no-backup-if-mismatch", "-p1", "-d", str(package)],
+                                    stdin=stream, capture_output=True)
+        if result.returncode:
+            return False
+    return "fair_share_Bps" in (package / "sim" / "stack" / "read_admission.py").read_text(encoding="utf-8", errors="replace")
+
+
+def patched_base_from_wsl(ws):
+    """base/<package>/{scripts,sim,patched} := the harness the runner builds in WSL with the strategy
+    patches: what a candidate's code really runs on, and what its overlay is diffed against."""
+    base = ws / "base" / "dynamo_vllm_cpu_sim"
+    script = """
+set -e
+root=%s
+cd $root/repo
+rm -rf $root/base_tree && mkdir -p $root/base_tree/input
+$root/repo/dynamo_vllm_cpu_sim/.venv/bin/python - <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, "%s/scripts/tuning/wsl")
+import run_tuning
+run_tuning.build_harness(dict(arm="candidate", strategy=True), Path("%s/base_tree"), sys.executable)
+PYEOF
+tar -C $root/base_tree/harness -cf $root/base_tree/tree.tar scripts sim patched
+echo BASE_TREE_OK
+""" % (wsl.WSL_ROOT, wsl.REPO, wsl.WSL_ROOT)
+    rc, out, err, reason = wsl.call(script, timeout=600)
+    if rc != 0 or "BASE_TREE_OK" not in out:
+        raise SystemExit("从 WSL 取打过补丁的冻结基线失败（%s %s）" % (reason, err[-300:]))
+    # Through the file share rather than a pipe: wsl.exe prints a proxy notice that is not tar.
+    archive = Path(r"\\wsl.localhost\%s%s\base_tree\tree.tar" % (wsl.DISTRO, wsl.WSL_ROOT.replace("/", "\\")))
+    with tarfile.open(archive) as tar:
+        members = [m for m in tar.getmembers() if m.name.split("/")[0] in ("scripts", "sim", "patched")]
+        for name in ("scripts", "sim", "patched"):
+            shutil.rmtree(base / name, ignore_errors=True)
+        tar.extractall(base, members=members, filter="data")
+    text = (base / "sim" / "stack" / "read_admission.py").read_text(encoding="utf-8", errors="replace")
+    if "fair_share_Bps" not in text:
+        raise SystemExit("冻结基线里没有策略补丁的内容（read_admission.py 缺 fair_share_Bps）")
 
 
 # ---------------------------------------------------------------- init
 
 def cmd_init(args):
     ws, repo = workspace_of(args), Path(args.repo).resolve()
+    bad = config.non_glm_models()
+    if bad:
+        # docs/新策略自动调优任务说明-20261128.md, section 6.4: a model that is not GLM refuses to start.
+        raise SystemExit("角色配置里有不是 GLM 的模型，拒绝部署：%s。Kimi 系列的额度已经用完。" % "、".join(bad))
     ws.mkdir(parents=True, exist_ok=True)
     for name in ("runs", "control", "dashboard", "requests", "digest", "meta", "tasks"):
         (ws / name).mkdir(exist_ok=True)
@@ -154,7 +221,8 @@ def cmd_init(args):
     write_json(ws / ".opencode" / "opencode.json", roles.OPENCODE_CONFIG)
     (ws / ".gitignore").write_text(IGNORE, encoding="utf-8")
 
-    # 3. the frozen package sources, read-only for agents and the diff base of every overlay
+    # 3. the frozen package sources, read-only for agents and the diff base of every overlay. They carry
+    #    the stack patch and the four strategy patches: that is the code a candidate changes.
     base = ws / "base"
     if base.exists():
         shutil.rmtree(base)
@@ -164,6 +232,8 @@ def cmd_init(args):
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(base, filter="data")
     report.write_code_map(ws)
+    (ws / "digest" / "params.md").write_text(report.params_markdown(), encoding="utf-8")
+    patched = patch_base(base)
 
     # 4. state
     store = Store(ws)
@@ -194,28 +264,47 @@ def cmd_init(args):
     # 7. controls
     write_controls(ws, Path(sys.executable).with_name("pythonw.exe"))
 
-    # 7b. the two digests the daemon rewrites are not tracked: as tracked files the guard reverted each
+    # 7b. the digests the daemon rewrites are not tracked: as tracked files the guard reverted each
     #     update to the committed version (the champion digest back to "none" after the next model task)
-    subprocess.run(["git", "-C", str(ws), "rm", "-q", "--cached", "--ignore-unmatch", "digest/baseline.md", "digest/champion.md"],
-                   check=False, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "rm", "-q", "--cached", "--ignore-unmatch", "digest/baseline.md", "digest/champion.md",
+                    "digest/factory.md", "digest/params.md"], check=False, capture_output=True)
+
+    # 7c. the base must be patched before it is committed: the guard restores tracked files after every
+    #     model task, so a patch applied after the commit would be undone.
+    wsl_done = False
+    if not patched and not args.skip_wsl:
+        wsl_setup(repo)
+        wsl_done = True
+        patched_base_from_wsl(ws)
+        if wsl.heavy_spread_available():
+            state = read_json(ws / "state.json")
+            state["capabilities"] = sorted(set(state.get("capabilities") or ["bandwidth", "snapshot"]) | {"heavy_spread"})
+            write_json(ws / "state.json", state)
+        (ws / "digest" / "params.md").write_text(
+            report.params_markdown(read_json(ws / "state.json").get("capabilities") or []), encoding="utf-8")
+        patched = True
+    if not patched:
+        print("警告：base/ 没有打上策略补丁（本机没有 patch，或指定了 --skip-wsl）。候选的覆盖层会和运行器实际运行的代码不一致；"
+              "不要用它评价候选。")
 
     # 8. commit everything that was written, so the tree the guard defends is the deployed one
     subprocess.run(["git", "-C", str(ws), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(ws), "commit", "-q", "-m", "workspace baseline %s" % commit[:10],
                     "--allow-empty"], check=True)
 
-    if not args.skip_wsl:
+    if not args.skip_wsl and not wsl_done:
         wsl_setup(repo)
     changed = frozen_mismatch(ws)
     if changed:
         print("警告：冻结文件与工作区登记的哈希不同：%s。重启守护进程之前先运行 control unfreeze，否则它拒绝启动。"
               % "、".join(changed))
-    print(json.dumps(dict(workspace=str(ws), commit=commit, branch=branch, frozen_changed=changed), ensure_ascii=False))
+    print(json.dumps(dict(workspace=str(ws), commit=commit, branch=branch, frozen_changed=changed,
+                          base_patched=patched), ensure_ascii=False))
     return 0
 
 
 def wsl_setup(repo):
-    """Import the branch into WSL as the frozen base and hash its harness."""
+    """Import the branch into WSL as the frozen base and hash its harnesses."""
     print("导入仓库到 WSL（约 820 MB）…")
     rc, out, err, reason = wsl.call("rm -rf %(root)s/repo.new && mkdir -p %(root)s/repo.new %(root)s/runs %(root)s/tmp\n"
                                     % dict(root=wsl.WSL_ROOT), timeout=300)
@@ -236,7 +325,7 @@ rm -rf %(root)s/repo && mv %(root)s/repo.new %(root)s/repo
 cd %(root)s/repo
 P=dynamo_vllm_cpu_sim
 [ -e $P/.venv ] || ln -s /root/.local/share/dynamo-vllm-simulation/139b58d6a3fb/.venv $P/.venv
-[ -e $P/upstream ] || ln -s "$(readlink -f /root/dv-repo-lql_1125_opt/$P/upstream 2>/dev/null || echo /nonexistent)" $P/upstream
+[ -e $P/upstream ] || ln -s /root/.local/share/dynamo-vllm-simulation/139b58d6a3fb/upstream $P/upstream
 test -x $P/.venv/bin/python && echo venv_ok
 test -d $P/upstream/vllm && echo upstream_ok || echo upstream_missing
 $P/.venv/bin/python scripts/tuning/wsl/run_tuning.py --base-manifest %(root)s/base_manifest.json
@@ -286,7 +375,8 @@ def cmd_gate(args):
         print("没有这个候选目录：candidates/%s" % cand_id)
         return 2
     state = read_json(ws / "state.json") if (ws / "state.json").exists() else {}
-    result = gates.static_gate(cand_dir, ws / "base", core.open_tier(state))
+    result = gates.static_gate(cand_dir, ws / "base", core.open_tier(state),
+                              state.get("capabilities") or ["bandwidth", "snapshot"])
     print("静态门禁：%s" % ("通过" if result.passed else "未通过"))
     for issue in result.issues:
         print("  问题：" + issue)
@@ -305,7 +395,7 @@ def cmd_smoke(args):
     ws = workspace_of(args)
     cand_id, workload = args.candidate, args.workload
     if not cand_id.isalnum() or workload not in config.WORKLOADS:
-        print("用法：python tune.py smoke <候选编号> <408|540|mooncake|agentx-narrow|agentx-flex>")
+        print("用法：python tune.py smoke <候选编号> <%s>" % "|".join(config.WORKLOADS))
         return 2
     cand_dir = ws / "candidates" / cand_id
     if not cand_dir.exists():
@@ -351,6 +441,9 @@ def cmd_smoke(args):
 
 def cmd_daemon(args):
     ws = workspace_of(args)
+    bad = config.non_glm_models()
+    if bad:
+        raise SystemExit("角色配置里有不是 GLM 的模型，拒绝启动：%s。Kimi 系列的额度已经用完。" % "、".join(bad))
     log = open(ws / "daemon.log", "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
     core.Daemon(ws).loop()
@@ -389,7 +482,11 @@ def cmd_control(args):
     elif args.action == "resume":
         for name in ("PAUSE", "STOP"):
             (control / name).unlink(missing_ok=True)
-        (ws / "NEEDS_HUMAN.md").unlink(missing_ok=True)
+        # A request, not a write of the state: the daemon returns from needs_human or from a pause when
+        # it sees the file, and removes it. Deleting NEEDS_HUMAN.md here did nothing: the daemon never
+        # looked at it.
+        (control / "RESUME").write_text("")
+        print("已继续。守护进程每 5 秒检查一次；如果它停在「需要人工处理」，会回到中断前的阶段。")
     elif args.action == "unfreeze":
         # A request, not a write: the daemon overwrites the state file every few seconds from memory,
         # so hashes written here while it runs would be lost, and it would refuse its next start.

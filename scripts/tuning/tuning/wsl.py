@@ -15,11 +15,13 @@ import time
 from pathlib import Path
 
 DISTRO = "Ubuntu-24.04"
-WSL_ROOT = "/root/tuning"
+# A root of its own: the previous run's /root/tuning holds its replays and is left untouched.
+WSL_ROOT = "/root/tuning-1128"
 REPO = WSL_ROOT + "/repo"
-PY = "/root/tuning/repo/dynamo_vllm_cpu_sim/.venv/bin/python"
-RUNNER = "/root/tuning/repo/scripts/tuning/wsl/run_tuning.py"
-BASE_MANIFEST = "/root/tuning/base_manifest.json"
+PY = "/root/tuning-1128/repo/dynamo_vllm_cpu_sim/.venv/bin/python"
+RUNNER = "/root/tuning-1128/repo/scripts/tuning/wsl/run_tuning.py"
+BASE_MANIFEST = "/root/tuning-1128/base_manifest.json"
+HEAVY_SPREAD_BUILD = "$HOME/.cache/dynamo-server-sim/build-heavy-spread/python"
 PORT_STEP = 100
 
 WSL_UTF8 = "1"
@@ -158,7 +160,11 @@ def running_runs():
 
 
 def candidate_tests(cand_dir_on_windows, max_tier, timeout=420):
-    """Build a harness with the candidate overlay and run its unit tests in WSL."""
+    """Build a harness with the candidate overlay and run its unit tests in WSL.
+
+    The harness always carries the four strategy patches (``strategy``): the candidate's overlay is a
+    diff against that patched code.
+    """
     source = to_wsl(cand_dir_on_windows)
     work = "%s/tmp/test_%s" % (WSL_ROOT, Path(cand_dir_on_windows).name)
     script = """
@@ -172,7 +178,7 @@ from pathlib import Path
 sys.path.insert(0, "%(wsl)s")
 import run_tuning
 work = Path("%(work)s")
-harness = run_tuning.build_harness(dict(arm="tfs", overlay="%(src)s/overlay", base_manifest="%(manifest)s",
+harness = run_tuning.build_harness(dict(arm="candidate", strategy=True, overlay="%(src)s/overlay", base_manifest="%(manifest)s",
                                         max_tier=%(tier)d), work, "%(py)s")
 print("HARNESS_OK", harness)
 PYEOF
@@ -191,6 +197,21 @@ echo "UNITTEST_RC=${PIPESTATUS[0]}"
         return "error", text[-3000:]
     passed = "UNITTEST_RC=0" in text
     return ("pass" if passed else "fail"), text[-6000:]
+
+
+def heavy_spread_available():
+    """Is the Dynamo build with --heavy-spread installed and complete in WSL?
+
+    The build was once assembled without a dot-directory holding libnixl.so: every replay then died at
+    start-up with "NIXL Python bindings must be installed". Hence the import test, not just a directory.
+    """
+    script = """
+d=$HOME/.cache/dynamo-server-sim/build-heavy-spread/python
+test -d "$d/dynamo" && test -f "$d/../.nixl_cu12.mesonpy.libs/libnixl.so" || exit 0
+PYTHONPATH="$d" %s -c 'import nixl, dynamo._core' >/dev/null 2>&1 && echo spread_ok
+""" % PY
+    rc, out, err, reason = call(script, timeout=120)
+    return "spread_ok" in out
 
 
 def cleanup_runs(keep):
