@@ -233,7 +233,9 @@ def cmd_init(args):
         tar.extractall(base, filter="data")
     report.write_code_map(ws)
     (ws / "digest" / "params.md").write_text(report.params_markdown(), encoding="utf-8")
-    patched = patch_base(base)
+    # With WSL the base is taken from the harness the runner builds (below), so that it is exactly what a
+    # candidate's code runs on. The local patch is the fallback for --skip-wsl.
+    patched = patch_base(base) if args.skip_wsl else False
 
     # 4. state
     store = Store(ws)
