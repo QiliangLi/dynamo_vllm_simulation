@@ -253,7 +253,10 @@ def cmd_init(args):
     #    change to a protected file after each model task, which would undo a fresh deploy.
     if not (ws / ".git").exists():
         subprocess.run(["git", "init", "-q", str(ws)], check=True)
-    for key, value in (("user.name", "tuning-workflow"), ("user.email", "tuning@localhost")):
+    # The guard restores a tracked file an agent touched with ``git checkout``. With the user's global
+    # autocrlf=true that would rewrite it with CRLF; for a frozen file the hash check then refuses the
+    # next start. The workspace repository keeps its files as stored.
+    for key, value in (("user.name", "tuning-workflow"), ("user.email", "tuning@localhost"), ("core.autocrlf", "false")):
         subprocess.run(["git", "-C", str(ws), "config", key, value], check=True)
 
     # 6. a worktree of the tuning branch, so commits never touch the user's checkout

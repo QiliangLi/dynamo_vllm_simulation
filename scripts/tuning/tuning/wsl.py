@@ -207,7 +207,7 @@ def heavy_spread_available():
     """
     script = """
 d=$HOME/.cache/dynamo-server-sim/build-heavy-spread/python
-test -d "$d/dynamo" && test -f "$d/../.nixl_cu12.mesonpy.libs/libnixl.so" || exit 0
+test -d "$d/dynamo" && test -f "$d/.nixl_cu12.mesonpy.libs/libnixl.so" || exit 0
 PYTHONPATH="$d" %s -c 'import nixl, dynamo._core' >/dev/null 2>&1 && echo spread_ok
 """ % PY
     rc, out, err, reason = call(script, timeout=120)
