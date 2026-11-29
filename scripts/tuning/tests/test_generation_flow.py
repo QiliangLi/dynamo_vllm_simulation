@@ -325,6 +325,17 @@ class GenerationFlow(unittest.TestCase):
         self.drive()
         self.assertTrue(self.d.state["champion"])
 
+    def test_no_parameter_candidate_is_made_before_the_generation_has_opened(self):
+        """The first real run made one in the moment before generation 1 opened; step_open then replaced
+        the generation's lists and that candidate was never advanced."""
+        param_search.plan = self.plan
+        self.d.state["gen"] = dict(n=0, step="open")
+        Search(self.d).tick_params()
+        self.assertEqual(self.d.state["candidates"], {})
+        self.d.state["gen"] = dict(n=1, step="open", opened=False)
+        Search(self.d).tick_params()
+        self.assertEqual(self.d.state["candidates"], {})
+
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
         the workers' load records (p625_720 with plain TFS measured 12264)."""

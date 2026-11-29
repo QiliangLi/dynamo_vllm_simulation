@@ -193,9 +193,16 @@ class Search:
     # ------------------------------------------------------------ parameter candidates
 
     def tick_params(self):
-        """When nothing waits for the machine, evaluate the next parameter candidate (section 6.1)."""
+        """When nothing waits for the machine, evaluate the next parameter candidate (section 6.1).
+
+        Only inside an opened generation: the first real run made one in the moment before generation 1
+        opened, and step_open then replaced the generation's lists, so that candidate was never advanced.
+        """
         state = self.state
-        if state["phase"] != "run" or self.d.busy() or self.active("param"):
+        gen = state["gen"]
+        if state["phase"] != "run" or not gen.get("opened") or gen.get("step") not in ("propose", "pipeline"):
+            return
+        if self.d.busy() or self.active("param"):
             return
         for item in param_search.plan(state, self.capabilities())[:1]:
             child = self.new_candidate(kind="param", lab=None, gen=state["gen"]["n"], tier=0, status="ready",
