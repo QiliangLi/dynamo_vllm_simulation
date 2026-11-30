@@ -282,6 +282,10 @@ class Search:
         notes = ["card.json 的字段：name、tier（整数，0 表示只用核心范围）、mechanism（signal/action/timing/feedback 四个列表，标签见上下文的机制地图）、"
                  "params（对象，键是 policy.json 里的点路径；数值参数给 value/min/max，枚举和布尔参数给 value/choices）、"
                  "causal、signature（列表，每项 workload/metric/direction）、failure、protection。",
+                 "signature 每项：workload 只能是 408、540、synthetic720、synthetic770、coldchat540 或 *；metric 只能是这些名字之一，"
+                 "不要带小节前缀（写 overload_s，不写 overload.overload_s；写 denied，不写 permits.denied_count）：%s；direction 只能是 down、up 或 flat。"
+                 % "、".join(config.SIGNATURE_METRICS),
+                 "交付前必须运行 `python tune.py gate %s`：它离线检查静态门禁，把问题列出来。改到它说「通过」再结束；门禁不过的候选直接淘汰，没有修订机会。" % cand_id,
                  "policy.json 只设登记表里的键和三个开关，取值在登记范围内。新增代码里的常数也要从 admission 配置读取，并先在 digest/params.md 登记不了的，写死前想清楚。",
                  "新增代码里不要出现 class_id、负载名、os.environ、open() 等被禁内容；确实需要的行在行尾写 `# tuning-allow: 理由`。",
                  "最多申请一次 `python tune.py smoke %s 408`，结果在 candidates/%s/smoke_agent.json。" % (cand_id, cand_id),
