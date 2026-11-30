@@ -1,0 +1,49 @@
+{
+ "generation": 7,
+ "at": 1796028609.2380755,
+ "champion": null,
+ "ladder": 2,
+ "parallel": 1,
+ "runs": {
+  "total": 601,
+  "ok": 595,
+  "failed": 6
+ },
+ "tokens": {
+  "glm": {
+   "input": 1595469,
+   "output": 135682,
+   "reasoning": 438096,
+   "calls": 14
+  },
+  "by_model": {
+   "kimi/zhipu/glm-5.4#high": {
+    "calls": 14,
+    "input": 1595469,
+    "output": 135682,
+    "reasoning": 438096
+   }
+  },
+  "by_role": {
+   "proposer": {
+    "input": 1595469,
+    "output": 135682,
+    "calls": 14
+   }
+  }
+ },
+ "history": [
+  {
+   "gen": 7,
+   "at": 1796028609.0236428,
+   "runs": 601,
+   "promoted": null,
+   "best_score": 0.11037596886931292,
+   "stall": 1
+  }
+ ],
+ "meta": {
+  "allocation": null,
+  "hypotheses": []
+ }
+}
