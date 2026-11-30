@@ -160,16 +160,60 @@ def check_card(card, max_tier):
                     add.append("params[%s] 需要 value、min、max 三个数，且 min <= value <= max" % name)
                 else:
                     result.params[name] = spec
-    signature = card["signature"]
-    if not isinstance(signature, list) or not signature:
+    if not isinstance(card.get("signature"), list) or not card["signature"]:
         add.append("signature 必须是非空列表：承诺哪些诊断量会往哪个方向变")
     else:
-        for item in signature:
-            if not (isinstance(item, dict) and item.get("workload") in list(WORKLOADS) + ["*"]
-                    and item.get("metric") in SIGNATURE_METRICS and item.get("direction") in ("up", "down")):
-                add.append("signature 的每一项需要 workload（%s 或 *）、metric（%s）、direction（up/down）"
-                           % ("/".join(WORKLOADS), "/".join(SIGNATURE_METRICS)))
+        dropped = normalize_signature(card)
+        if not card["signature"]:
+            add.append("signature 里没有一项读得懂，需要 workload（%s 或 *）、metric（%s）、direction（down/up/flat）；读不懂的有：%s"
+                       % ("/".join(WORKLOADS), "/".join(SIGNATURE_METRICS), "；".join(dropped[:3])))
+        elif dropped:
+            # Generation 2 of the first real run lost both proposals to this: they had written the
+            # metrics as the digests show them (overload.overload_s, permits.denied_count) and one
+            # direction as "flat". What cannot be read is ignored and said; it does not cost the replay.
+            result.warnings.append("signature 里读不懂、已忽略的项：%s" % "；".join(dropped[:5]))
     return result
+
+
+# How a promised metric may be spelled besides its registered name: as the digests show it
+# (``section.key``), or under a close variant.
+METRIC_ALIASES = {
+    "denied_count": "denied", "denials": "denied", "completion_s": "makespan_s", "makespan": "makespan_s",
+    "ttft": "mean_ttft_s", "mean_ttft": "mean_ttft_s", "light": "light_ttft_mean_s", "heavy": "heavy_ttft_mean_s",
+    "blocked": "blocked_requests", "idle": "idle_s", "overload": "overload_s",
+}
+DIRECTION_ALIASES = {
+    "down": "down", "smaller": "down", "lower": "down", "decrease": "down", "减少": "down", "变小": "down",
+    "up": "up", "larger": "up", "higher": "up", "increase": "up", "增加": "up", "变大": "up",
+    "flat": "flat", "unchanged": "flat", "stable": "flat", "不变": "flat", "持平": "flat",
+}
+
+
+def normalize_metric(name):
+    """The registered name of a promised metric, or None when it is none of them."""
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if name in SIGNATURE_METRICS:
+        return name
+    bare = name.rsplit(".", 1)[-1].strip()
+    return METRIC_ALIASES.get(bare, bare if bare in SIGNATURE_METRICS else None)
+
+
+def normalize_signature(card):
+    """Rewrite the card's promises into the registered vocabulary. Returns the ones that cannot be read,
+    which are left out."""
+    kept, dropped = [], []
+    for item in card.get("signature") or []:
+        metric = normalize_metric(item.get("metric")) if isinstance(item, dict) else None
+        workload = str(item.get("workload") or "*").strip() if isinstance(item, dict) else ""
+        direction = DIRECTION_ALIASES.get(str(item.get("direction") or "").strip().lower()) if isinstance(item, dict) else None
+        if metric and workload in list(WORKLOADS) + ["*"] and direction:
+            kept.append(dict(workload=workload, metric=metric, direction=direction))
+        else:
+            dropped.append(json.dumps(item, ensure_ascii=False, default=str)[:120])
+    card["signature"] = kept
+    return dropped
 
 
 def in_range(value, spec):
@@ -323,6 +367,7 @@ def signature_check(card, pairs):
     Returns (kept, missed): the promises that were observed, and those that were not.
     """
     kept, missed = [], []
+    normalize_signature(card)
     for item in card.get("signature", []):
         votes = []
         for name in ([item["workload"]] if item["workload"] != "*" else sorted(pairs)):
@@ -340,8 +385,14 @@ def signature_check(card, pairs):
             except (KeyError, TypeError):
                 votes.append(False)
                 continue
-            votes.append(after < before * 0.98 if item["direction"] == "down" else after > before * 1.02)
-        text = "%s 上 %s 变%s" % (item["workload"], item["metric"], "小" if item["direction"] == "down" else "大")
+            direction = item["direction"]
+            if direction == "down":
+                votes.append(after < before * 0.98)
+            elif direction == "up":
+                votes.append(after > before * 1.02)
+            else:   # flat: it was promised not to move; a reference of zero cannot move
+                votes.append(before == 0 or abs(after - before) <= 0.02 * abs(before))
+        text = "%s 上 %s 变%s" % (item["workload"], item["metric"], {"down": "小", "up": "大", "flat": "化不大"}.get(item["direction"], "?"))
         if votes and 2 * sum(votes) >= len(votes):
             kept.append(text)
         else:

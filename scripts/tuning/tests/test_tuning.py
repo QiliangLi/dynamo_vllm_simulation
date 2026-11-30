@@ -733,15 +733,40 @@ class SignatureVocabulary(unittest.TestCase):
             self.assertRegex(source, r"%s=dict\(" % re.escape(section), metric)
             self.assertRegex(source, r"\b%s=" % re.escape(key), metric)
 
-    def test_a_wrongly_named_promise_is_refused_by_the_card_check(self):
-        card = dict(name="x", tier=0, mechanism=dict(signal=["demand_sum"], action=["admit"], timing=["schedule"], feedback=["closed_loop"]),
-                   params={}, causal="因果链说明文字需要足够长才能通过检查，这里是凑长度的说明文字。",
-                   signature=[dict(workload="408", metric="overload.read_stretch_p95", direction="down")],
-                   failure="失效模式的说明文字也需要足够长才能通过检查，这里是凑长度的说明文字。",
-                   protection="保护机制的说明文字也需要足够长才能通过检查，这里是凑长度的说明文字。")
-        self.assertTrue(any("signature" in issue for issue in gates.check_card(card, 0).issues))
-        card["signature"] = [dict(workload="408", metric="read_stretch_p95", direction="down")]
-        self.assertEqual(gates.check_card(card, 0).issues, [])
+    def test_promises_are_read_in_the_digest_spelling_and_unreadable_ones_are_left_out(self):
+        """Generation 2 of the first real run lost both proposals at the gate: the metrics were spelled
+        as the digests show them (overload.overload_s, permits.denied_count) and one direction was "flat"."""
+        def card(signature):
+            return dict(name="x", tier=0, mechanism=dict(signal=["demand_sum"], action=["admit"], timing=["schedule"], feedback=["closed_loop"]),
+                        params={}, causal="因果链说明文字需要足够长才能通过检查，这里是凑长度的说明文字。",
+                        signature=signature,
+                        failure="失效模式的说明文字也需要足够长才能通过检查，这里是凑长度的说明文字。",
+                        protection="保护机制的说明文字也需要足够长才能通过检查，这里是凑长度的说明文字。")
+        promises = [dict(workload="synthetic720", metric="overload.overload_s", direction="down"),
+                    dict(workload="*", metric="permits.denied_count", direction="up"),
+                    dict(workload="408", metric="completion_s", direction="flat"),
+                    dict(workload="mooncake", metric="bogus", direction="sideways"),
+                    dict(workload="*", metric="workers.starved_idle_s", direction="higher")]
+        value = card(promises)
+        result = gates.check_card(value, 0)
+        self.assertTrue(result.passed, result.issues)
+        self.assertTrue(any("读不懂、已忽略" in text for text in result.warnings), result.warnings)
+        self.assertEqual(value["signature"], [dict(workload="synthetic720", metric="overload_s", direction="down"),
+                                              dict(workload="*", metric="denied", direction="up"),
+                                              dict(workload="408", metric="makespan_s", direction="flat"),
+                                              dict(workload="*", metric="starved_idle_s", direction="up")])
+        value = card([dict(workload="*", metric="bogus", direction="down")])
+        self.assertTrue(any("没有一项读得懂" in issue for issue in gates.check_card(value, 0).issues))
+        self.assertEqual(gates.check_card(card([dict(workload="408", metric="read_stretch_p95", direction="down")]), 0).issues, [])
+        # "flat" is kept while the quantity stays within 2% of the reference.
+        value = card([dict(workload="*", metric="idle_s", direction="flat"), dict(workload="*", metric="overload_s", direction="down")])
+        digest = lambda overload, idle: {"overload": {"overload_s": overload}, "workers": {"idle_s": idle}}  # noqa: E731
+        pairs = {w: dict(cand=digest(2.0, 6.1), ref=digest(4.0, 6.0)) for w in W}
+        self.assertEqual(gates.signature_check(value, pairs), (["* 上 idle_s 变化不大", "* 上 overload_s 变小"], []))
+        # ... and missed where it moved by more than 2%. (A "*" promise is kept when half the workloads keep it.)
+        pairs["408"] = dict(cand=digest(2.0, 6.5), ref=digest(4.0, 6.0))
+        value = card([dict(workload="408", metric="idle_s", direction="flat"), dict(workload="*", metric="overload_s", direction="down")])
+        self.assertEqual(gates.signature_check(value, pairs), (["* 上 overload_s 变小"], ["408 上 idle_s 变化不大"]))
 
 
 class LadderRungs(unittest.TestCase):
