@@ -442,6 +442,85 @@ class GenerationFlow(unittest.TestCase):
                          "quantile=0.9，heavy_spread=5")
         self.assertIn("改代码：read_admission.py", report.change_text(dict(policy={}, gate=dict(files=["sim/stack/read_admission.py"]))))
 
+    def test_a_stall_review_whose_file_cannot_be_read_is_asked_for_again(self):
+        """The first real stall review (2026-11-30) was lost: one trailing comma in a six-minute output,
+        and the stall counter was reset as if the review had happened."""
+        from tuning import roles
+        self.code_lab = None
+        self.quality = dict(A="flat", B="flat")
+        original = self.fake_task
+        state = self.d.state
+
+        def broken_then_fixed(task_id, role, task_md, write_paths, shell, **options):
+            original(task_id, role, task_md, write_paths, shell, **options)
+            if task_id == "meta_stall_5":
+                path = self.tmp / "meta" / "amendments" / "stall_5.json"
+                path.write_text(path.read_text(encoding="utf-8").rstrip()[:-1] + ",\n}\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    json.loads(path.read_text(encoding="utf-8"))       # really unreadable for a strict parser
+        self.d.start_task = broken_then_fixed
+        self.drive(generations=5)
+        self.assertEqual(state["gen"]["step"], "meta")
+        search = Search(self.d)
+        for _ in range(8):
+            search.step()
+            self.feed()
+            if state["gen"]["step"] == "open":
+                break
+        # The flow's own parser undoes a trailing comma; nothing had to be asked for again.
+        self.assertNotIn("meta_stall_5_fix", state["tasks"])
+        self.assertEqual(state["meta"]["lessons_md"], "复盘：只调 fair_share_factor 不够。")
+        self.assertEqual(state["stall"], 0)
+
+        # Really unreadable twice: the counter stays at the trigger level, so the next close reviews again.
+        def always_broken(task_id, role, task_md, write_paths, shell, **options):
+            original(task_id, role, task_md, write_paths, shell, **options)
+            if task_id.startswith("meta_stall_5"):
+                (self.tmp / "meta" / "amendments" / "stall_5.json").write_text("{这不是 JSON", encoding="utf-8")
+        self.d.start_task = always_broken
+        (self.tmp / "meta" / "amendments" / "stall_5.json").write_text("{这不是 JSON", encoding="utf-8")
+        state["gen"] = dict(n=5, step="meta", opened=False)
+        state["stall"] = 5
+        for _ in range(8):
+            search.step()
+            self.feed()
+            if state["gen"]["step"] == "open":
+                break
+        self.assertIn("meta_stall_5_fix", state["tasks"])
+        self.assertEqual(state["gen"], dict(n=5, step="open", opened=False))
+        self.assertEqual(state["stall"], config.STALL_GENERATIONS)
+        self.assertTrue(any("停滞计数保持不变" in a["text"] for a in state["alerts"]))
+        self.assertTrue((self.tmp / "tasks" / "meta_stall_5_fix" / "TASK.md").read_text(encoding="utf-8").count("读不出来"))
+
+    def test_roles_parse_json_reads_what_models_write(self):
+        from tuning import roles
+        self.assertEqual(roles.parse_json('```json\n{"a": [1, 2,], "b": "x",}\n```'), {"a": [1, 2], "b": "x"})
+        self.assertEqual(roles.parse_json('{"a": 1 // note\n}'), {"a": 1})
+        self.assertEqual(roles.parse_json("{'a': True, 'b': None}"), {"a": True, "b": None})
+        self.assertEqual(roles.parse_json('前言 {"a": 1} 后记'), {"a": 1})
+        with self.assertRaises(ValueError):
+            roles.parse_json("{这不是 JSON")
+
+    def test_a_review_dropped_into_requests_is_applied(self):
+        from tuning import roles
+        self.code_lab = None
+        self.drive()
+        request = self.tmp / "requests" / "amendment_stall_11.json"
+        (self.tmp / "meta" / "amendments").mkdir(parents=True, exist_ok=True)
+        source = self.tmp / "meta" / "amendments" / "stall_11.json"
+        source.write_text('{"lessons_md": "复盘 Lessons", "proposer_hints": "提示", "hypotheses": [{"family": "f", "status": "open"}],}', encoding="utf-8")
+        write_json(request, dict(file="meta/amendments/stall_11.json", note="第一次复盘的输出当时读不出来"))
+        self.d.take_requests()
+        state = self.d.state
+        self.assertEqual((state["meta"]["lessons_md"], state["meta"]["proposer_hints"]), ("复盘 Lessons", "提示"))
+        self.assertEqual(len(state["meta"]["hypotheses"]), 1)
+        self.assertFalse(request.exists())
+        self.assertIn("复盘 Lessons", (self.tmp / "meta" / "lessons.md").read_text(encoding="utf-8"))
+        # A file outside the workspace is refused.
+        write_json(request, dict(file="../elsewhere.json"))
+        self.d.take_requests()
+        self.assertTrue(any("没有读出来" in a["text"] for a in state["alerts"]))
+
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
         the workers' load records (p625_720 with plain TFS measured 12264)."""

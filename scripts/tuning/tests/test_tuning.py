@@ -477,6 +477,15 @@ class DigestTests(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class ParseJsonTests(unittest.TestCase):
+    def test_trailing_commas_comments_and_python_spelling_are_read(self):
+        from tuning import roles
+        self.assertEqual(roles.parse_json('{"a": [1, 2,], // c\n "b": {"c": 3, },}'), {"a": [1, 2], "b": {"c": 3}})
+        self.assertEqual(roles.parse_json("{'a': False, 'b': None}"), {"a": False, "b": None})
+        with self.assertRaises(ValueError):
+            roles.parse_json("[1, 2")
+
+
 class ModelRecordTests(unittest.TestCase):
     def test_the_model_a_task_ran_on_is_read_from_opencode_not_assumed_from_the_role(self):
         """The provider is the user's gateway, called "kimi" for GLM too; opencode's own default is a Kimi model."""

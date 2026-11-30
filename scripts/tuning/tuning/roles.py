@@ -140,8 +140,31 @@ def strip_fences(text):
     return text[start:end + 1] if start >= 0 and end > start else text
 
 
+def _strip_comments(text):
+    """// and /* */ comments outside string literals."""
+    return re.sub(r'("(?:\\.|[^"\\])*")|(//[^\n]*|/\*.*?\*/)', lambda m: m.group(1) or "", text, flags=re.S)
+
+
 def parse_json(text):
-    return json.loads(strip_fences(text))
+    """The JSON a model wrote, raising ValueError when it cannot be read.
+
+    Models slip in ways a parser can undo: a comma before a closing bracket, a comment, Python
+    spelling (single quotes, True, None). The first real stall review (2026-11-30, six minutes of GLM)
+    was lost to one trailing comma, and the role that wrote it has no shell to check its file with.
+    """
+    text = strip_fences(text)
+    error = None
+    for candidate in (text, _strip_comments(re.sub(r",\s*([}\]])", r"\1", text))):
+        try:
+            return json.loads(candidate)
+        except ValueError as first:
+            error = error or first
+    import ast
+    try:
+        value = ast.literal_eval(text)
+    except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
+        raise ValueError("模型写的 JSON 读不出来（%s）：%s" % (error, text[:120]))
+    return value
 
 
 def task_book(task_dir, title, goal, inputs, outputs, notes=()):
