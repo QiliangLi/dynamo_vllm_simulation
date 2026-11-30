@@ -386,11 +386,14 @@ class Search:
 
     def enqueue_level1(self, cand_id):
         """Level 1: one round per workload. A parameter candidate asks for one workload at a time, so a
-        proposal that becomes ready meanwhile waits for one replay, not five."""
+        proposal that becomes ready meanwhile waits for one replay, not five. Nothing new is asked while
+        one of its rounds is still waiting: in the first real run the pipeline loop asked for all five
+        within one pass."""
         cand = self.cand(cand_id)
         if cand["kind"] == "param":
-            missing = [w for w in config.WORKLOADS
-                       if not (cand["runs"].get(w) or {}).get("screen") and not cand["queued"].get(queued_key("screen", w))]
+            if any(cand["queued"].get(queued_key("screen", w)) for w in config.WORKLOADS):
+                return
+            missing = [w for w in config.WORKLOADS if not (cand["runs"].get(w) or {}).get("screen")]
             if missing:
                 self.enqueue(cand_id, "screen", config.LEVEL1_RUNS, workloads=missing[:1])
         else:
@@ -498,10 +501,19 @@ class Search:
         decision = evaluator.decide_promotion(vs_ref)
         cand["decision"] = decision
         weaker = evaluator.regressing(vs_factory)
-        uncertain = evaluator.needs_more_runs(vs_ref, reference, cand["runs"], target)
         if not (ok_light and decision["promote"]) or weaker:
-            if uncertain and target < config.MAX_CONFIRM_RUNS:
-                cand["confirm_target"] = min(config.MAX_CONFIRM_RUNS, target + 5)
+            # More rounds (section 4: "差距小于噪声时自动加轮，最多 15 轮") only for a candidate that
+            # already looks better and merely lacks confidence. One that looks worse, or that regresses
+            # somewhere, is not helped by more rounds.
+            promising = (not weaker and (decision["score"] or 0) > 0 and (evaluator.total_score(vs_light) or 0) > 0
+                         and not decision["regressions"] and not evaluator.regressing(vs_light))
+            # The workloads that are still uncertain are those that would get runs under the next target;
+            # asked at the current target every workload is complete and none is ever listed. The previous
+            # run passed the current target, so its "up to 15 rounds" never once came into play.
+            following = min(config.MAX_CONFIRM_RUNS, target + 5)
+            uncertain = evaluator.needs_more_runs(vs_ref, reference, cand["runs"], following)
+            if promising and target < config.MAX_CONFIRM_RUNS and uncertain:
+                cand["confirm_target"] = following
                 self.enqueue(cand_id, "confirm", cand["confirm_target"], workloads=uncertain)
                 return True
             reasons = []

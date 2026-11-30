@@ -25,7 +25,10 @@ from tuning.store import read_json, write_json  # noqa: E402
 W = list(config.WORKLOADS)
 LIGHT = dict(ttft=[2.0, 2.1, 1.9, 2.05, 1.95], makespan=[10.0, 10.1, 9.9, 10.05, 9.95])
 # A factor on light for each quality: mean TTFT and makespan.
-QUALITY = dict(good=(0.8, 0.9), mild=(0.9, 0.95), bad=(1.3, 1.2), flat=(0.9, 1.04))
+QUALITY = dict(good=(0.8, 0.9), mild=(0.9, 0.95), bad=(1.3, 1.2), flat=(0.9, 1.04),
+              # Rounds that alternate: the two-round mean is clearly better than a mild champion's, the
+              # five-round mean is not (noisy_worse) or is better but uncertain (noisy_better).
+              noisy_worse=((0.7, 0.7, 1.4, 1.4, 1.4), 0.98), noisy_better=((0.4, 0.9, 1.15, 1.15, 1.15), 0.9))
 DIGEST = dict(overload=dict(overload_s=4.0, near_overload_s=1.0, peak_demand_GBs=40.0, link_utilization=0.7,
                             layer_overload_s=3.0, saturated_s=2.0, read_stretch_median=2.0, read_stretch_p95=8.0,
                             link_time_s=5.0, transfer_span_s=7.0),
@@ -116,10 +119,14 @@ class GenerationFlow(unittest.TestCase):
         return run_id
 
     def fake_enqueue(self, cand_id, tag, rounds, workloads=None, stress=False, exclusive=None):
+        cand = self.d.state["candidates"][cand_id]
         if stress:
-            known = self.d.state["candidates"][cand_id].get("attack_specs") or []
-            self.d.state["candidates"][cand_id]["attack_specs"] = known + [name for name in (workloads or []) if name not in known]
+            known = cand.get("attack_specs") or []
+            cand["attack_specs"] = known + [name for name in (workloads or []) if name not in known]
         for workload in workloads or W:
+            # Like the real one: an outstanding counter per tag and workload, which collect() lowers.
+            key = core.queued_key(tag, workload)
+            cand["queued"][key] = cand["queued"].get(key, 0) + 1
             self.enqueued.append((cand_id, tag, rounds, workload, stress))
             self.all_enqueued.append((cand_id, tag, rounds, workload, stress))
 
@@ -165,8 +172,12 @@ class GenerationFlow(unittest.TestCase):
         while self.enqueued:
             cand_id, tag, rounds, workload, stress = self.enqueued.pop(0)
             cand = self.d.state["candidates"][cand_id]
+            key = core.queued_key(tag, workload)
+            cand["queued"][key] = max(0, cand["queued"].get(key, 0) - 1)
             quality = cand.get("quality", "bad" if cand["kind"] == "param" else "good")
             f_ttft, f_mk = QUALITY[quality]
+            if stress and isinstance(f_ttft, tuple):
+                f_ttft = sum(f_ttft) / len(f_ttft)
             if stress:
                 rows = cand["runs"].setdefault(workload, {}).setdefault(tag, [])
                 light = self.d.state["stress_baseline"][workload]["light"]
@@ -177,9 +188,9 @@ class GenerationFlow(unittest.TestCase):
             rows = cand["runs"].setdefault(workload, {}).setdefault(tag, [])
             base = self.d.state["baseline"][workload]["light"]
             while len(rows) < rounds:
-                ttft = base["ttft"][len(rows) % 5] * f_ttft
+                ttft = base["ttft"][len(rows) % 5] * (f_ttft[len(rows) % len(f_ttft)] if isinstance(f_ttft, tuple) else f_ttft)
                 makespan = base["makespan"][len(rows) % 5] * f_mk
-                digest = digest_with(overload=1.0 if quality == "good" else 6.0)
+                digest = digest_with(overload=1.0 if quality in ("good", "noisy_better") else 6.0)
                 if tag == "smoke" and self.event_total:
                     digest["admission_events"] = dict(total=self.event_total, cap=10000, kept=self.event_total, capped=False)
                 rows.append(dict(run=self.mkrun(workload, ttft, makespan, digest), ttft=ttft, makespan=makespan, stress=None))
@@ -296,6 +307,15 @@ class GenerationFlow(unittest.TestCase):
         self.bad_lab = "B"
         original = self.fake_task
         calls = Counter()
+        original_enqueue = self.fake_enqueue
+
+        def one_at_a_time(search_, cand_id, tag, *args, **kwargs):
+            # ``feed`` empties ``enqueued`` after every step, so a request still in it is waiting.
+            if tag == "screen":
+                self.assertEqual([e for e in self.enqueued if e[0] == cand_id and e[1] == "screen"], [],
+                                 "a second level-1 round was asked for while one was still waiting")
+            original_enqueue(cand_id, tag, *args, **kwargs)
+        Search.enqueue = one_at_a_time
 
         def slow(task_id, role, task_md, write_paths, shell, **options):
             calls[task_id] += 1
@@ -373,6 +393,31 @@ class GenerationFlow(unittest.TestCase):
         self.d.take_requests()
         self.assertFalse((requests / "candidate_bogus.json").exists())
         self.assertTrue(any("手工候选「乱来的」没有受理" in a["text"] and "fair_share_factor = 99" in a["text"] for a in self.d.state["alerts"]))
+
+    def test_more_rounds_go_only_to_a_candidate_that_already_looks_better(self):
+        """Section 4: more rounds when the difference is within noise, up to 15. A candidate whose
+        five rounds already look worse than the champion is not helped by ten more."""
+        self.code_lab = None
+        # Generation 1: the first proposal passes the levels on five rounds that already look worse than
+        # the reference (the best factory arm); it is rejected at once, not after ten more rounds.
+        self.quality = dict(A="noisy_worse", B="bad")
+        self.drive()
+        first = self.d.state["candidates"]["c0001"]
+        self.assertEqual(first["status"], "rejected")
+        self.assertEqual(self.counts_of("c0001", "confirm"), {5})
+        self.assertIn("第 3 级淘汰", first["reason"])
+        # Generation 2: one that looks better but cannot be pinned down on five rounds gets more, in
+        # steps of five and only for the workloads that are still uncertain, until it is judged.
+        self.quality = dict(A="noisy_better", B="bad")
+        self.d.state["gen"] = dict(n=1, step="open", opened=False)
+        self.drive(generations=2)
+        second = self.d.state["candidates"]["c0003"]
+        self.assertIn(next(iter(self.counts_of("c0003", "confirm"))), (10, 15))
+        self.assertEqual(second["status"], "champion")      # pinned down and promoted after the extra rounds
+        # The extra rounds were asked for with a higher target, only for the workloads still uncertain.
+        later = [e for e in self.all_enqueued if e[0] == "c0003" and e[1] == "confirm" and e[2] > config.CONFIRM_RUNS]
+        self.assertTrue(later)
+        self.assertEqual(max(e[2] for e in later), next(iter(self.counts_of("c0003", "confirm"))))
 
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
