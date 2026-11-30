@@ -694,52 +694,69 @@ class Search:
             self.d.alert("连续 %d 代没有候选通过第 2 级，元策略师复盘一次" % self.state["stall"], level="warn")
             self.d.log("stall_reached", stall=self.state["stall"], generation=generation)
 
+    def read_amendment(self, generation):
+        """The stall review's JSON for ``generation``: (value, ''), or (None, why) when it cannot be read."""
+        try:
+            return roles.parse_json((self.ws / "meta" / "amendments" / ("stall_%d.json" % generation)).read_text(encoding="utf-8")), ""
+        except (OSError, ValueError) as error:
+            return None, str(error)
+
     def step_meta(self):
-        """The stall review: the meta-strategist updates the lessons once, then the search goes on."""
+        """The stall review: the meta-strategist updates the lessons once, then the search goes on.
+
+        A review whose file cannot be read is asked for again, once, with the parser's complaint: the
+        role has no shell and cannot check its own JSON. If that fails too, the stall counter stays at
+        the trigger level, so the review is attempted again after the next generation. (The first real
+        review, 2026-11-30, was lost to one trailing comma and the counter was reset anyway.)
+        """
         gen = self.state["gen"]
         generation = gen["n"]
         report = "generations/gen_%d/report.md" % generation
         output = "meta/amendments/stall_%d.json" % generation
-        status = self.ensure("meta_stall_%d" % generation, "meta", ["meta/amendments/**"], self.read_shell, lambda: roles.task_book(
-            self.ws / "tasks" / ("meta_stall_%d" % generation), "停滞复盘（第 %d 代之后）" % generation,
-            "连续 %d 代没有候选通过第 2 级评价。更新经验教训、假设库和下一代的重点提示，让搜索本身变得更好。" % self.state["stall"],
-            [(report, "最近一代的报告"), ("digest/gen_%d/context_A.md" % generation, "本代开始时的上下文与机制地图"),
-             ("digest/factory.md", "出厂参考"), ("digest/params.md", "参数登记表"),
-             ("generations", "之前各代的报告：generations/gen_<n>/report.md")],
-            [(output, "JSON：lessons_md、hypotheses（列表：family/status/priority/note）、proposer_hints、why_stalled（一两句）")],
-            ["不能改评价规则、范围清单、基线定义。", "每条经验都要引用证据。", "重点提示要具体到参数和方向。"]),
-            max_attempts=2, session=self.state["meta"].get("session"))
+        task = "meta_stall_%d" % generation
+        status = self.ensure(task, "meta", ["meta/amendments/**"], self.read_shell,
+                             lambda: self.meta_book(task, generation, report, output, []), max_attempts=2,
+                             session=self.state["meta"].get("session"))
         if status == "wait":
             return
-        self.apply_amendment(generation, status)
+        amendment, error = self.read_amendment(generation)
+        if amendment is None and status == "ok":
+            fix = task + "_fix"
+            status = self.ensure(fix, "meta", ["meta/amendments/**"], self.read_shell,
+                                 lambda: self.meta_book(fix, generation, report, output, [
+                                     "上一次写进这个文件的内容读不出来：%s。重写整个文件。" % error[:300],
+                                     "文件必须是严格的 JSON：不要尾逗号，不要注释，不要单引号，字符串里不要换行符以外的控制字符。"]),
+                                 max_attempts=1, session=self.state["tasks"].get(task, {}).get("session_id"))
+            if status == "wait":
+                return
+            amendment, error = self.read_amendment(generation)
+        if not isinstance(amendment, dict):
+            self.d.alert("停滞复盘没有给出可读取的结果，停滞计数保持不变，下一代收尾时再复盘一次：%s" % error[:200], level="warn")
+            self.d.log("stall_review_failed", generation=generation, status=status, error=error[:300])
+            self.state["stall"] = config.STALL_GENERATIONS
+            self.state["gen"] = dict(n=generation, step="open", opened=False)
+            return
+        applied = apply_amendment_values(self.state, amendment, generation,
+                                         session=(self.state["tasks"].get(task) or {}).get("session_id"))
         self.state["stall"] = 0
         self.state["gen"] = dict(n=generation, step="open", opened=False)
-        self.d.log("stall_review_done", generation=generation, status=status)
+        self.d.log("stall_review_done", generation=generation, status=status, **applied)
 
-    def apply_amendment(self, generation, status):
-        meta = self.state["meta"]
-        record = self.state["tasks"].get("meta_stall_%d" % generation, {})
-        if record.get("session_id"):
-            meta["session"] = record["session_id"]
-        amendment = None
-        try:
-            amendment = roles.parse_json((self.ws / "meta" / "amendments" / ("stall_%d.json" % generation)).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        if not isinstance(amendment, dict) or status != "ok":
-            self.d.alert("元策略师没有给出可解析的复盘，沿用上一代的提示", level="warn")
-            self.write_meta_files()
-            return
-        before = {key: json.loads(json.dumps(meta.get(key))) for key in ("lessons_md", "hypotheses", "proposer_hints")}
-        if isinstance(amendment.get("lessons_md"), str) and amendment["lessons_md"].strip():
-            meta["lessons_md"] = amendment["lessons_md"][:20000]
-        if isinstance(amendment.get("hypotheses"), list):
-            meta["hypotheses"] = [h for h in amendment["hypotheses"] if isinstance(h, dict) and "family" in h][:80]
-        if isinstance(amendment.get("proposer_hints"), str):
-            meta["proposer_hints"] = amendment["proposer_hints"][:4000]
-        meta.setdefault("amendments", []).append(dict(gen=generation, at=time.time(), before=before, stall=True))
-        self.write_meta_files()
-        self.d.log("meta_amendment", generation=generation, hypotheses=len(meta["hypotheses"]))
+    def meta_book(self, task, generation, report, output, extra_notes):
+        notes = ["不能改评价规则、范围清单、基线定义。", "每条经验都要引用证据。", "重点提示要具体到参数和方向。",
+                 "输出文件必须是严格的 JSON（不要尾逗号、注释、单引号）；你没有 shell，写之前在脑子里逐项核对括号和引号。"]
+        return roles.task_book(
+            self.ws / "tasks" / task, "停滞复盘（第 %d 代之后）" % generation,
+            "连续 %d 代没有候选通过第 2 级评价。更新经验教训、假设库和下一代的重点提示，让搜索本身变得更好。" % self.state["stall"],
+            [(report, "最近一代的报告"), ("digest/gen_%d/context_A.md" % generation, "本代开始时的上下文、已试过的候选与机制地图"),
+             ("digest/factory.md", "出厂参考"), ("digest/params.md", "参数登记表"),
+             ("digest/code_map.md", "代码地图：策略的位置与硬约束"),
+             ("generations", "之前各代的报告：generations/gen_<n>/report.md")],
+            [(output, "JSON：lessons_md、hypotheses（列表：family/status/priority/note）、proposer_hints、why_stalled（一两句）")],
+            notes + list(extra_notes))
+
+    def write_meta_files(self):
+        write_meta_files(self.ws, self.state)
 
     def write_meta_files(self):
         meta = self.state["meta"]
@@ -799,6 +816,34 @@ def _mean_summary(daemon, run_ids):
     rows = [read_json(daemon.ws / "runs" / run_id / "result.json")["summary"] for run_id in run_ids]
     return {key: statistics.mean(row[key] for row in rows) for key in ("mean_ttft_s", "makespan_s")}
 
+
+
+def apply_amendment_values(state, amendment, generation=None, session=None):
+    """Put a stall review (lessons, hypotheses, hints) into the state. Returns what changed."""
+    meta = state["meta"]
+    if session:
+        meta["session"] = session
+    before = {key: json.loads(json.dumps(meta.get(key))) for key in ("lessons_md", "hypotheses", "proposer_hints")}
+    changed = []
+    if isinstance(amendment.get("lessons_md"), str) and amendment["lessons_md"].strip():
+        meta["lessons_md"] = amendment["lessons_md"][:20000]
+        changed.append("lessons_md")
+    if isinstance(amendment.get("hypotheses"), list):
+        meta["hypotheses"] = [h for h in amendment["hypotheses"] if isinstance(h, dict) and "family" in h][:80]
+        changed.append("hypotheses")
+    if isinstance(amendment.get("proposer_hints"), str):
+        meta["proposer_hints"] = amendment["proposer_hints"][:4000]
+        changed.append("proposer_hints")
+    meta.setdefault("amendments", []).append(dict(gen=generation, at=time.time(), before=before, stall=True))
+    return dict(changed=changed, hypotheses=len(meta["hypotheses"]))
+
+
+def write_meta_files(ws, state):
+    """meta/lessons.md and meta/hypotheses.json, from the state."""
+    meta = state["meta"]
+    (Path(ws) / "meta").mkdir(parents=True, exist_ok=True)
+    (Path(ws) / "meta" / "lessons.md").write_text(meta.get("lessons_md") or "（还没有）", encoding="utf-8")
+    write_json(Path(ws) / "meta" / "hypotheses.json", meta.get("hypotheses") or [])
 
 class Finalizer:
     """After the user asks to stop: a fresh interleaved confirmation, the merge, the report, exit."""

@@ -15,7 +15,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import config, evaluator, gates, llm, wsl
+from . import config, evaluator, gates, llm, roles, wsl
 from .store import Store, read_json, write_json
 
 FROZEN_FILES = ("evaluator.py", "config.py", "scope.py", "gates.py")
@@ -521,6 +521,36 @@ class Daemon:
                 queue.remove(run_id)
                 queue.insert(0, run_id)
         self.take_manual_candidates()
+        self.take_manual_amendments()
+
+    def take_manual_amendments(self):
+        """A stall review a person drops into ``requests/amendment_*.json``.
+
+        ``{"file": "meta/amendments/stall_11.json", "note": "..."}``: the file is read with the lenient
+        parser and its lessons, hypotheses and hints go into the state, like the flow's own review. For
+        a review whose output the daemon could not read at the time (the first real one, 2026-11-30).
+        """
+        folder = self.ws / "requests"
+        if not folder.exists():
+            return
+        for path in sorted(folder.glob("amendment_*.json")):
+            try:
+                request = read_json(path)
+                source = (self.ws / str(request["file"])).resolve()
+                if not source.is_relative_to(self.ws.resolve()):
+                    raise ValueError("file must be inside the workspace")
+                amendment = roles.parse_json(source.read_text(encoding="utf-8"))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.alert("手工放入的复盘没有读出来：%r" % error, level="error")
+                self.log("manual_amendment_refused", error=repr(error))
+                path.unlink()
+                continue
+            from .search import apply_amendment_values, write_meta_files
+            applied = apply_amendment_values(self.state, amendment, generation=self.state["gen"]["n"])
+            write_meta_files(self.ws, self.state)
+            self.log("manual_amendment", file=str(request.get("file")), note=str(request.get("note", ""))[:200], **applied)
+            self.alert("已应用手工放入的复盘：%s" % str(request.get("note") or request.get("file"))[:120])
+            path.unlink()
 
     def take_manual_candidates(self):
         """Values-only candidates a person drops into ``requests/candidate_*.json``.
