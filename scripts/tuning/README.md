@@ -64,7 +64,7 @@ python D:\Coding\tfs-tuning-1128\tune.py control pause | resume | stop | restart
 - **只用 GLM。** `tune.py init` 和 `tune.py daemon` 启动时核对 `config.MODELS`，出现不是 GLM 的模型 ID 就拒绝启动。Kimi 系列的额度已用完。模型 ID 里的 `kimi/` 是网关提供商的名字，GLM 也挂在它下面；看板按 opencode 的会话记录显示实际使用的模型。
 - **导出给 WSL 的树必须是 LF。** `git archive` 会按 `core.autocrlf` 转换，导出时要加 `-c core.autocrlf=false`，否则负载目录里未受保护的 `.gitattributes` 哈希对不上，`manage.py export` 失败。
 - **普通 TFS 在 `synthetic720` 上跑不出有效轮次**（账本事件约 12300 条，超过入口保留的 10000 条）。它只是参考：第 0 代在它失败两次后不再测该负载，其余负载照测。light 约 7900 条，不受影响。
-- **重新部署**：改了 `scripts/tuning/` 之后，提交并把 `lql_1128_tuning` 快进到同一提交（`git -C <工作区>\repo merge --ff-only lql_1128_opt`），运行 `python scripts/tuning/tune.py --workspace D:\Coding\tfs-tuning-1128 init --skip-wsl`，改了 WSL 侧的代码时去掉 `--skip-wsl`，然后 `python D:\Coding\tfs-tuning-1128\tune.py control restart`。
+- **重新部署**：改了 `scripts/tuning/` 之后提交并推送 `lql_1128_opt`，再把 `lql_1128_tuning` 跟上（`git -C <工作区>\repo merge lql_1128_opt`；守护进程在这个分支上有自己的小结提交，所以是合并而不是快进），推送；然后运行 `python scripts/tuning/tune.py --workspace D:\Coding\tfs-tuning-1128 init --skip-wsl`，改了 WSL 侧的代码时去掉 `--skip-wsl`，最后 `python D:\Coding\tfs-tuning-1128\tune.py control restart`。守护进程只把工作区里的 `tuning\` 和 `tune.py` 当作自己的代码，`init` 会重新拷贝它们。
 - **动了冻结区**（`evaluator.py`、`config.py`、`scope.py`、`gates.py`），部署后还要 `control unfreeze`。不要在守护进程运行时直接改写 `state.json`。
 
 ## 硬规则在哪里
