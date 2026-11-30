@@ -419,6 +419,29 @@ class GenerationFlow(unittest.TestCase):
         self.assertTrue(later)
         self.assertEqual(max(e[2] for e in later), next(iter(self.counts_of("c0003", "confirm"))))
 
+    def test_the_proposers_context_lists_what_was_tried_and_why_it_stopped(self):
+        """Generation 7 of the first real run proposed "drop the quantile line" a third time: the context
+        showed rejected candidates as bare ids."""
+        self.code_lab = None
+        self.bad_lab = "B"
+        self.drive()
+        report.write_context(self.d, 2, "A")
+        context = (self.tmp / "digest" / "gen_2" / "context_A.md").read_text(encoding="utf-8")
+        self.assertIn("## 已试过的候选", context)
+        self.assertIn("参照对象是 `c0001`", context)      # the champion of generation 1
+        good = next(c for c, r in self.d.state["candidates"].items() if r.get("quality") == "good")
+        bad = next(c for c, r in self.d.state["candidates"].items() if r.get("quality") == "bad")
+        # What it changed, how far it got, its result against the reference, why it stopped.
+        self.assertRegex(context, r"\| `%s` \| llm \| fair_share_factor=1\.5[^|]*\| 第 1 级 \| 408 -62/-33" % bad)
+        self.assertRegex(context, r"\| `%s` \| llm \| fair_share_factor=1\.5[^|]*\| 第 3 级 \| 408 \+0/\+0 540 " % good)
+        self.assertIn("第 1 级淘汰", context)
+        # A candidate still being drafted is not listed.
+        self.d.state["candidates"]["c0099"] = dict(id="c0099", kind="llm", status="drafting", gen=2, runs={})
+        self.assertNotIn("`c0099`", report.tried_table(self.d.state, 2))
+        self.assertEqual(report.change_text(dict(policy=dict(admission=dict(bandwidth_permits=True, quantile=0.9), launch=dict(heavy_spread="5")))),
+                         "quantile=0.9，heavy_spread=5")
+        self.assertIn("改代码：read_admission.py", report.change_text(dict(policy={}, gate=dict(files=["sim/stack/read_admission.py"]))))
+
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
         the workers' load records (p625_720 with plain TFS measured 12264)."""
