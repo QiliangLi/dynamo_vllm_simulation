@@ -793,10 +793,13 @@ class ParamSearchTests(unittest.TestCase):
         key, value = next(iter(first["moves"].items()))
         self.assertEqual(first["policy"]["admission"][key.rsplit(".", 1)[-1]], value)
         self.assertEqual(len(first["moves"]), 1)
-        self.assertEqual(param_search.PRIORITY[0], "admission.fair_share_factor")
-        self.assertEqual([item["moves"] for item in plan[:2]],
-                         [{"admission.fair_share_factor": 0.5}, {"admission.fair_share_factor": 4.0}])
+        # The post-denial light limit is swept first, with the value c0004 reached indirectly besides the ends.
+        self.assertEqual(param_search.PRIORITY[0], "admission.light_limit_factor")
+        self.assertEqual([item["moves"] for item in plan[:4]],
+                         [{"admission.light_limit_factor": 0.25}, {"admission.light_limit_factor": 0.0},
+                          {"admission.light_limit_factor": 2.0}, {"admission.fair_share_factor": 0.5}])
         keys = [list(item["moves"])[0] for item in plan if item["base"] == first["base"]]
+        self.assertEqual(keys.count("admission.quantile"), 5)          # 0.6, 0.8, 0.9, then the ends 0.5 and 0.95
         self.assertEqual(keys.count("admission.light_pick"), 2)        # smallest, earliest
         self.assertEqual(keys.count("launch.heavy_spread"), 0)         # no build on this machine
         # Under force_light nothing is a heavy read: the classification and ledger knobs change nothing.
@@ -817,7 +820,7 @@ class ParamSearchTests(unittest.TestCase):
         plan = param_search.plan(state, frozenset({"bandwidth", "snapshot", "heavy_spread"}))
         self.assertEqual(plan[0]["base_name"], "冠军 c0009")
         moves = [item["moves"] for item in plan if item["base"] == plan[0]["base"]]
-        self.assertIn({"launch.heavy_spread": "5"}, moves[:6])
+        self.assertIn({"launch.heavy_spread": "5"}, moves[:14])
         self.assertNotIn({"launch.heavy_spread": "10"}, moves)
         self.assertNotIn({"admission.permit_budget_factor": 0.5}, moves)
         self.assertIn({"admission.permit_budget_factor": 1.2}, moves)

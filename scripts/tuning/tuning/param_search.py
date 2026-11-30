@@ -14,12 +14,21 @@ import math
 from . import config, evaluator
 from .report import baseline_series, factory_series, series
 
-# Coarse sweeps go in this order: the knobs with the most leverage first.
-PRIORITY = ("admission.fair_share_factor", "admission.permit_budget_factor", "admission.headroom_factor",
-            "launch.heavy_spread", "admission.light_limit_factor", "admission.quantile",
-            "routing_accounting.waiting_factor", "admission.max_heavy_permits", "admission.heavy_needs_quantile",
+# Coarse sweeps go in this order: the knobs with the most leverage first. Reordered on 2026-11-30 after
+# generation 1 of the first real run: fair_share_factor 4.0 lifted 408's TTFT by 19% without changing
+# the classification (122 heavy hints against 120), which makes the post-denial light limit, not the
+# share line, the lever to sweep first; and quantile 0.95 (c0003) gave up the gains on the long workloads.
+PRIORITY = ("admission.light_limit_factor", "admission.fair_share_factor", "admission.heavy_needs_quantile",
+            "admission.quantile", "admission.permit_budget_factor", "launch.heavy_spread",
+            "admission.headroom_factor", "admission.max_heavy_permits", "routing_accounting.waiting_factor",
             "admission.light_pick", "admission.all_over_pick", "admission.snapshot_order",
             "admission.headroom_reserve_fraction", "admission.retry_interval_wall_s")
+# First-pass values besides the ends of the range, for knobs whose interesting region is inside it.
+# light_limit_factor 0.25 is what fair_share_factor 4.0 reached indirectly (1.56 GB/s against 6.25).
+COARSE_EXTRA = {
+    "admission.light_limit_factor": [0.25],
+    "admission.quantile": [0.6, 0.8, 0.9],
+}
 # Knobs of the heavy-read classification and of the permit ledger. With force_light nothing is a heavy
 # read, so they change nothing.
 HEAVY_KNOBS = frozenset({
@@ -88,7 +97,8 @@ def current_value(policy, key):
 
 
 def coarse_values(key, policy):
-    """Two or three values across the range, away from the current one."""
+    """Two to four values across the range, away from the current one: the ends, then any extra
+    first-pass values the knob has."""
     spec = config.PARAMS[key]
     current = current_value(policy, key)
     if spec["unit"] in ("bool", "enum"):
@@ -97,7 +107,8 @@ def coarse_values(key, policy):
     if spec["unit"] == "count":
         wanted = [1, 2, 4] if current == 0 else [0, 2, 4]
         return sorted({value for value in wanted if low <= value <= high and value != current})
-    return [value for value in (low, high) if value != current]
+    wanted = list(COARSE_EXTRA.get(key, [])) + [low, high]
+    return [value for value in wanted if low <= value <= high and value != current]
 
 
 def _mid(a, b, low):

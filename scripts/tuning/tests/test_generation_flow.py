@@ -336,7 +336,7 @@ class GenerationFlow(unittest.TestCase):
         self.assertEqual(record["kind"], "param")
         self.assertEqual(record["base_name"], "出厂 带宽加权准入 + 上报感知")   # the best factory arm
         self.assertEqual(len(record["moves"]), 1)
-        self.assertEqual(list(record["moves"])[0], "admission.fair_share_factor")
+        self.assertEqual(list(record["moves"])[0], "admission.light_limit_factor")
         self.assertTrue((self.tmp / "candidates" / param / "policy.json").exists())
         # One workload per request: the five level-1 rounds were asked for one at a time.
         asked = [e for e in self.all_enqueued if e[0] == param and e[1] == "screen"]
