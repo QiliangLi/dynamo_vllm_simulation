@@ -368,6 +368,12 @@ class Search:
             cand["card"] = card
         cand["policy"] = gates.load_policy(folder)
         code = any(rel.endswith(".py") for rel in result.files)
+        if not code:
+            # Settings an earlier candidate already ran with: the answer is known, the replay is wasted.
+            # (Generation 18 of the first real run proposed quantile=0.8 a third time.)
+            twin = self.same_settings(cand_id)
+            if twin:
+                return self.reject(cand_id, "取值与已经跑过的候选 %s 完全相同，不再回放。那一次：%s" % (twin["id"], (twin.get("reason") or twin.get("status") or "")[:200]))
         if code and not cand.get("tests_passed"):
             with self.d._wsl_lock:
                 passed, detail = wsl.candidate_tests(folder, cand.get("tier", 0))
@@ -404,6 +410,17 @@ class Search:
                 self.enqueue(cand_id, "screen", config.LEVEL1_RUNS, workloads=missing[:1])
         else:
             self.enqueue(cand_id, "screen", config.LEVEL1_RUNS)
+
+    def same_settings(self, cand_id):
+        """An earlier, finished candidate whose policy is exactly this one's, or None."""
+        key = param_search.policy_key(self.cand(cand_id).get("policy"))
+        if key == "{}":
+            return None
+        for other in self.state["candidates"].values():
+            if other["id"] != cand_id and other.get("policy") and param_search.policy_key(other["policy"]) == key \
+                    and other.get("status") in ("rejected", "stuck", "champion", "retired"):
+                return other
+        return None
 
     def at_smoke(self, cand_id):
         cand = self.cand(cand_id)

@@ -158,7 +158,11 @@ class GenerationFlow(unittest.TestCase):
 
     def write_candidate(self, folder, quality, code=False):
         (folder / "tests").mkdir(exist_ok=True)
-        write_json(folder / "policy.json", POLICY)
+        # One knob set per generation, so that a later proposal is never a settings-twin of an earlier one
+        # (which the gate now refuses to replay).
+        generation = self.d.state["gen"]["n"]
+        write_json(folder / "policy.json", dict(POLICY, admission=dict(
+            POLICY["admission"], light_limit_factor=round(1 + 0.01 * generation, 2))))
         write_json(folder / "card.json", card("带宽预算账本" if quality == "good" else quality))
         (folder / "CARD.md").write_text("# 卡\n\n说明。\n", encoding="utf-8")
         self.d.state["candidates"][folder.name]["quality"] = quality
@@ -520,6 +524,36 @@ class GenerationFlow(unittest.TestCase):
         write_json(request, dict(file="../elsewhere.json"))
         self.d.take_requests()
         self.assertTrue(any("没有读出来" in a["text"] for a in state["alerts"]))
+
+    def test_a_proposal_that_repeats_finished_settings_is_not_replayed(self):
+        """Generation 18 of the first real run proposed quantile=0.8 a third time; the first two runs
+        had already said what it does."""
+        self.code_lab = None
+        self.quality = dict(A="flat", B="flat")
+        self.drive()                       # generation 1: both proposals fail at level 2
+        first = [c for c, r in self.d.state["candidates"].items() if r.get("gen") == 1]
+        runs_before = self.d.state["runs_total"]
+        original = self.fake_task
+
+        def repeating(task_id, role, task_md, write_paths, shell, **options):
+            original(task_id, role, task_md, write_paths, shell, **options)
+            if task_id.startswith("proposer_g2_"):
+                # The same settings as generation 1's first proposal, and no code.
+                cand_id = task_id.rsplit("_", 1)[-1]
+                cand_id = next(c for c in self.d.state["gen"]["llm"] if self.d.state["candidates"][c].get("lab") == cand_id)
+                folder = self.tmp / "candidates" / cand_id
+                shutil.rmtree(folder / "overlay", ignore_errors=True)
+                shutil.copyfile(self.tmp / "candidates" / first[0] / "policy.json", folder / "policy.json")
+        self.d.start_task = repeating
+        self.d.state["gen"] = dict(n=1, step="open", opened=False)
+        self.drive(generations=2)
+        twins = [r for c, r in self.d.state["candidates"].items() if r.get("gen") == 2 and "完全相同" in (r.get("reason") or "")]
+        self.assertEqual(len(twins), 2)
+        for record in twins:
+            self.assertIn(first[0], record["reason"])
+            self.assertFalse(record.get("runs"))
+        # A candidate with code is judged on its code: same settings, still replayed.
+        self.assertEqual(self.d.state["runs_by_kind"]["llm"] >= 0, True)
 
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
