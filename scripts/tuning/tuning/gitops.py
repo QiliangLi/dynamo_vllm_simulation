@@ -30,10 +30,31 @@ def _ready(repo):
 
 
 def _sync(repo):
-    """Commit what is staged, then push the branch and its tuning tags. Returns a problem text or ''."""
-    _git(repo, "push", "origin", BRANCH, "--follow-tags")
-    if _git(repo, "status", "--porcelain").stdout.strip():
-        return "工作树不干净，暂不提交"
+    """Push the branch and its tuning tags, then say what is still uncommitted. Returns a problem text or ''."""
+    push = _git(repo, "push", "origin", BRANCH, "--follow-tags")
+    if push.returncode:
+        return "git push 失败：%s" % (push.stderr or push.stdout).strip()[-300:]
+    dirty = _git(repo, "status", "--porcelain").stdout.strip()
+    if dirty:
+        return "已推送，但工作树里还有没提交的内容：%s" % dirty.replace("\n", "；")[:200]
+    return ""
+
+
+def _commit(repo, paths, message):
+    """Stage ``paths`` and commit them. Returns a problem text or ''.
+
+    Return codes are checked and git's own words are kept: generation 4 of the first real run left its
+    folder untracked and the daemon could only say "worktree not clean", not why.
+    """
+    add = _git(repo, "add", "--", *paths)
+    if add.returncode:
+        return "git add 失败：%s" % (add.stderr or add.stdout).strip()[-300:]
+    staged = _git(repo, "status", "--porcelain", "--", *paths).stdout.strip()
+    if not staged:
+        return ""
+    commit = _git(repo, "commit", "-q", "-m", message)
+    if commit.returncode:
+        return "git commit 失败：%s" % (commit.stderr or commit.stdout).strip()[-300:]
     return ""
 
 
@@ -60,18 +81,23 @@ def record_champion(daemon, cand_id):
                     review=cand.get("review"), incumbent=cand.get("incumbent"), policy=cand.get("policy"),
                     tier=cand.get("tier", 0), recorded=time.time())
     (dest / "evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    _git(repo, "add", "--", str(dest.relative_to(repo)).replace("\\", "/"))
-    _git(repo, "commit", "-q", "-m", "TFS自动调优冠军 %s：第 %d 代，排序分 %s（基线提交 %s）"
-         % (cand_id, cand["gen"], "%.2f%%" % (100 * (cand.get("score") or 0)), daemon.state["base_commit"][:10]))
-    _git(repo, "tag", "-f", "tfs-tuning/%s" % cand_id)
-    problem = _sync(repo)
+    problem = _commit(repo, [str(dest.relative_to(repo)).replace("\\", "/")],
+                      "TFS自动调优冠军 %s：第 %d 代，排序分 %s（基线提交 %s）"
+                      % (cand_id, cand["gen"], "%.2f%%" % (100 * (cand.get("score") or 0)), daemon.state["base_commit"][:10]))
+    if not problem:
+        _git(repo, "tag", "-f", "tfs-tuning/%s" % cand_id)
+        problem = _sync(repo)
     daemon.state.setdefault("unpushed", []).append(cand_id) if problem else None
     if problem:
         raise RuntimeError(problem)
 
 
 def record_generation(daemon, generation):
-    """Commit one generation's summary and dashboard snapshot (section 13)."""
+    """Commit one generation's summary and dashboard snapshot (section 13).
+
+    The whole ``generations/`` folder is staged, so a summary an earlier pass failed to commit goes in
+    with this one.
+    """
     repo = worktree(daemon)
     if not _ready(repo):
         raise RuntimeError("仓库工作树不可用（%s）" % repo)
@@ -89,9 +115,13 @@ def record_generation(daemon, generation):
         meta=dict(allocation=state["meta"].get("allocation"), hypotheses=state["meta"].get("hypotheses"))),
         ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     (dest / "lessons.md").write_text(daemon.state["meta"].get("lessons_md") or "", encoding="utf-8")
-    _git(repo, "add", "--", str(dest.relative_to(repo)).replace("\\", "/"))
-    _git(repo, "commit", "-q", "-m", "TFS自动调优第 %d 代小结" % generation)
-    problem = _sync(repo)
+    folder = ROOT + "/generations"
+    pending = _git(repo, "status", "--porcelain", "--", folder).stdout.splitlines()
+    extra = [line[3:] for line in pending if ("gen_%d" % generation) not in line]
+    problem = _commit(repo, [folder], "TFS自动调优第 %d 代小结" % generation
+                      + ("（并补上之前没提交成的小结：%s）" % "、".join(extra)[:200] if extra else ""))
+    if not problem:
+        problem = _sync(repo)
     if problem:
         raise RuntimeError(problem)
 

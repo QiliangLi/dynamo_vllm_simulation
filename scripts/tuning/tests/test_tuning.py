@@ -885,5 +885,75 @@ class ParamSearchTests(unittest.TestCase):
         self.assertEqual(card["params"]["admission.light_pick"], dict(value="smallest", choices=["largest_fit", "smallest", "earliest"]))
 
 
+class GitBookkeeping(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        from types import SimpleNamespace
+        from tuning import gitops
+        self.tmp = Path(tempfile.mkdtemp())
+        self.repo = self.tmp / "ws" / "repo"
+        self.repo.mkdir(parents=True)
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo)] + list(args), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+        git("init", "-q", "-b", gitops.BRANCH)
+        for key, value in (("user.name", "t"), ("user.email", "t@localhost"), ("core.autocrlf", "false")):
+            git("config", key, value)
+        (self.repo / "README").write_text("x\n", encoding="utf-8")
+        git("add", "README")
+        git("commit", "-q", "-m", "base")
+        self.git = git
+        self.gitops = gitops
+        self.daemon = SimpleNamespace(ws=self.tmp / "ws", state=dict(
+            champion=None, ladder=0, parallel=1, runs_total=10, runs_ok=9, runs_failed=1, tokens={}, history=[],
+            meta=dict(allocation=None, hypotheses=[], lessons_md="")))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def summary(self, generation):
+        source = self.daemon.ws / "generations" / ("gen_%d" % generation)
+        source.mkdir(parents=True, exist_ok=True)
+        (source / "report.md").write_text("# %d\n" % generation, encoding="utf-8")
+
+    def committed(self):
+        return self.git("log", "--format=%s").stdout.strip().splitlines()
+
+    def test_a_summary_an_earlier_pass_left_behind_goes_in_with_the_next_one(self):
+        """Generation 4 of the first real run stayed untracked, and the daemon could only say that the
+        worktree was not clean."""
+        original = self.gitops._sync
+        self.gitops._sync = lambda repo: ""
+        try:
+            self.summary(4)
+            (self.repo / "scripts/tuning/generations/gen_4").mkdir(parents=True)
+            (self.repo / "scripts/tuning/generations/gen_4/report.md").write_text("left behind\n", encoding="utf-8")
+            self.summary(5)
+            self.gitops.record_generation(self.daemon, 5)
+        finally:
+            self.gitops._sync = original
+        self.assertEqual(len(self.committed()), 2)
+        self.assertIn("补上之前没提交成的小结", self.committed()[0])
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+        self.assertTrue((self.repo / "scripts/tuning/generations/gen_5/summary.json").exists())
+
+    def test_git_failures_say_what_git_said(self):
+        original = self.gitops._sync
+        calls = []
+        self.gitops._sync = lambda repo: calls.append(repo) or ""
+        try:
+            self.summary(7)
+            self.gitops.record_generation(self.daemon, 7)
+        finally:
+            self.gitops._sync = original
+        self.assertEqual(len(calls), 1)
+        problem = self.gitops._commit(self.repo, ["scripts/tuning/generations/nope"], "x")
+        self.assertTrue(problem.startswith("git add 失败"), problem)
+        self.assertIn("nope", problem)
+        self.assertEqual(len(self.committed()), 2)
+        # Nothing new, nothing to commit, no complaint.
+        self.assertEqual(self.gitops._commit(self.repo, ["scripts/tuning/generations"], "again"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
