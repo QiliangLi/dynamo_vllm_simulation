@@ -549,6 +549,54 @@ def write_champion_digest(daemon):
     (daemon.ws / "digest" / "champion.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+SHORT = {"408": "408", "540": "540", "synthetic720": "720", "synthetic770": "770", "coldchat540": "混合540"}
+
+
+def change_text(cand):
+    """What a candidate changed, in one cell: its settings and the files it replaced."""
+    policy = cand.get("policy") or {}
+    admission = policy.get("admission") or {}
+    parts = ["%s=%s" % (key, value) for key, value in admission.items()
+             if key not in ("bandwidth_permits", "prefill_bandwidth_selection") or value is not True]
+    launch = policy.get("launch") or {}
+    parts += ["heavy_spread=%s" % value for key, value in launch.items()]
+    parts += ["%s=%s" % (key, value) for key, value in (policy.get("routing_accounting") or {}).items()]
+    files = [rel.rsplit("/", 1)[-1] for rel in ((cand.get("gate") or {}).get("files") or [])]
+    if files:
+        parts.insert(0, "改代码：" + "、".join(files))
+    return "，".join(str(part) for part in parts) or "（见 CARD.md）"
+
+
+def tried_table(state, generation, limit=30):
+    """The candidates of earlier generations: what each changed, how far it got, its result against the
+    reference, and why it stopped. Written by the program.
+
+    In the first real run generation 7 proposed "drop the quantile line" a third time: the context showed
+    rejected candidates as bare ids with a score against light, so nothing told the proposer what had
+    been tried or how badly it had gone.
+    """
+    reference, incumbent = reference_series(state)
+    rows = []
+    for cand_id, cand in state["candidates"].items():
+        if (cand.get("gen") or 0) >= generation or cand.get("status") in ("drafting", "drafted"):
+            continue
+        tag = best_tag(cand)
+        if tag:
+            res = evaluator.workload_result(reference, series(cand.get("runs"), tag))
+            result = " ".join("%s %+.0f/%+.0f" % (SHORT[w], 100 * res[w]["ttft"], 100 * res[w]["makespan"])
+                              if w in res else "%s -" % SHORT[w] for w in W)
+        elif cand.get("runs"):
+            result = "没有跑完五个负载"
+        else:
+            result = "没有回放"
+        rows.append(["`%s`" % cand_id, cand.get("kind"), change_text(cand), "第 %s 级" % (cand.get("level") or 0),
+                     result, (cand.get("reason") or cand.get("status") or "")[:150]])
+    if not rows:
+        return "（之前的代还没有候选。）"
+    head = "参照对象是 `%s`。成绩是 平均TTFT / 完成时间，正数是比参照对象好；取该候选轮次最多的一组回放，单轮或两轮的数字在噪声内不能当结论。" % (incumbent or "默认策略")
+    return head + "\n\n" + table(["候选", "类型", "改了什么", "走到", "408 | 540 | 720 | 770 | 混合540", "结局与原因"], rows[-limit:])
+
+
 def write_context(daemon, generation, lab):
     state = daemon.state
     rows = scored(state)
@@ -563,6 +611,7 @@ def write_context(daemon, generation, lab):
                           pct(_mean(r["results"], "makespan")), pct(r["score"]), r["cand"].get("status")] for r in rows[:12]]), ""]
     else:
         lines += ["还没有任何候选或出厂档位跑完五个负载。", ""]
+    lines += ["## 已试过的候选（之前的代）", "", tried_table(state, generation), ""]
     meta = state["meta"]
     lines += ["## 经验教训", "", meta.get("lessons_md") or "（还没有）", "",
               "## 本代提示", "", "给提案人：%s" % (meta.get("proposer_hints") or "（无）"), ""]
