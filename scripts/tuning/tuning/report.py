@@ -7,6 +7,7 @@ signals the ledger can see when it decides.
 """
 import html
 import json
+import re
 import statistics
 import time
 from pathlib import Path
@@ -550,6 +551,18 @@ def write_champion_digest(daemon):
 
 
 SHORT = {"408": "408", "540": "540", "synthetic720": "720", "synthetic770": "770", "coldchat540": "混合540"}
+ELIMINATED_AT = re.compile(r"^第 (\d) 级淘汰")
+
+
+def reached_level(cand):
+    """The level a candidate was eliminated at, else the level it holds.
+
+    A candidate rejected at level 2 holds ``level`` 1, the last one it passed: the generation report and
+    the tried-candidates table showed "第 1 级" beside "第 2 级淘汰". The second stall review (2026-12-01)
+    had to tell its readers to count by the reason column and not by the level column.
+    """
+    match = ELIMINATED_AT.match(cand.get("reason") or "")
+    return int(match.group(1)) if match else int(cand.get("level") or 0)
 
 
 def change_text(cand):
@@ -589,7 +602,7 @@ def tried_table(state, generation, limit=30):
             result = "没有跑完五个负载"
         else:
             result = "没有回放"
-        rows.append(["`%s`" % cand_id, cand.get("kind"), change_text(cand), "第 %s 级" % (cand.get("level") or 0),
+        rows.append(["`%s`" % cand_id, cand.get("kind"), change_text(cand), "第 %s 级" % reached_level(cand),
                      result, (cand.get("reason") or cand.get("status") or "")[:150]])
     if not rows:
         return "（之前的代还没有候选。）"
@@ -752,7 +765,7 @@ def write_generation_report(daemon):
     for cand in mine:
         mechanism, params = mechanism_text(cand.get("card"))
         rows.append([cand["id"], cand["kind"], (cand.get("card") or {}).get("name", ""), mechanism, params, cand.get("status"),
-                     "第 %s 级" % (cand.get("level") or 0), pct(cand.get("score")), cand.get("reason") or ""])
+                     "第 %s 级" % reached_level(cand), pct(cand.get("score")), cand.get("reason") or ""])
     lines += [table(["候选", "类型", "名称", "机制：信号 × 动作 · 时机 · 反馈", "参数", "状态", "到达", "排序分", "原因"], rows)
               or "（本代没有候选）", ""]
     per_workload = [row for row in scored(state, with_factory=False) if row["cand"].get("gen") == generation]

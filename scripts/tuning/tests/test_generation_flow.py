@@ -675,6 +675,21 @@ class GenerationFlow(unittest.TestCase):
         search.watch_idle()
         self.assertEqual(state["alerts"], [])
 
+    def test_a_candidate_rejected_at_level_2_is_shown_as_having_reached_level_2(self):
+        """It holds ``level`` 1, the last level it passed. The second stall review (2026-12-01) found the
+        generation reports showing "第 1 级" beside "第 2 级淘汰" and told its readers to count by reason only."""
+        self.code_lab = None
+        self.quality = dict(A="flat", B="bad")           # flat: both directions not right, out at level 2
+        self.drive()
+        state = self.d.state
+        flat = next(c for c, r in state["candidates"].items() if r.get("quality") == "flat")
+        self.assertEqual((state["candidates"][flat]["level"], state["candidates"][flat]["reason"][:7]), (1, "第 2 级淘汰"))
+        self.assertEqual(report.reached_level(state["candidates"][flat]), 2)
+        context = report.tried_table(state, 2)
+        self.assertRegex(context, r"\| `%s` \| llm \| [^|]*\| 第 2 级 \| " % flat)
+        self.assertEqual(report.reached_level(dict(level=3, reason="")), 3)
+        self.assertEqual(report.reached_level(dict(level=0, reason="静态门禁未通过")), 0)
+
     def test_level1_wording_names_the_band_and_the_line(self):
         from tuning.search import level1_wording
         bands = {"synthetic720": dict(ttft=0.16, makespan=0.008)}
