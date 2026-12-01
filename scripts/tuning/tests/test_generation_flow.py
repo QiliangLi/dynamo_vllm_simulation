@@ -26,6 +26,8 @@ W = list(config.WORKLOADS)
 LIGHT = dict(ttft=[2.0, 2.1, 1.9, 2.05, 1.95], makespan=[10.0, 10.1, 9.9, 10.05, 9.95])
 # A factor on light for each quality: mean TTFT and makespan.
 QUALITY = dict(good=(0.8, 0.9), mild=(0.9, 0.95), bad=(1.3, 1.2), flat=(0.9, 1.04),
+              # Clearly better and tight: never uncertain, but not enough to carry the total on its own.
+              close=(0.92, 0.92),
               # Rounds that alternate: the two-round mean is clearly better than a mild champion's, the
               # five-round mean is not (noisy_worse) or is better but uncertain (noisy_better).
               noisy_worse=((0.7, 0.7, 1.4, 1.4, 1.4), 0.98), noisy_better=((0.4, 0.9, 1.15, 1.15, 1.15), 0.9))
@@ -95,6 +97,7 @@ class GenerationFlow(unittest.TestCase):
         self.all_enqueued = []      # everything ever enqueued, for assertions; ``feed`` empties the other
         self.bad_lab = None
         self.quality = {}            # per proposal group: good, bad or flat
+        self.quality_by_workload = {}  # per workload, over the candidate's quality: real noise differs per workload
         self.code_lab = "A"          # the group whose proposal changes code (so goes through the smoke)
         self.event_total = None      # ledger events of a smoke replay, when the fake digest reports them
         self.redteam_verdict = None  # what the fake red team writes, on top of its default "pass"
@@ -179,6 +182,8 @@ class GenerationFlow(unittest.TestCase):
             key = core.queued_key(tag, workload)
             cand["queued"][key] = max(0, cand["queued"].get(key, 0) - 1)
             quality = cand.get("quality", "bad" if cand["kind"] == "param" else "good")
+            if not stress:
+                quality = self.quality_by_workload.get(workload, quality)
             f_ttft, f_mk = QUALITY[quality]
             if stress and isinstance(f_ttft, tuple):
                 f_ttft = sum(f_ttft) / len(f_ttft)
@@ -194,7 +199,7 @@ class GenerationFlow(unittest.TestCase):
             while len(rows) < rounds:
                 ttft = base["ttft"][len(rows) % 5] * (f_ttft[len(rows) % len(f_ttft)] if isinstance(f_ttft, tuple) else f_ttft)
                 makespan = base["makespan"][len(rows) % 5] * f_mk
-                digest = digest_with(overload=1.0 if quality in ("good", "noisy_better") else 6.0)
+                digest = digest_with(overload=1.0 if quality in ("good", "noisy_better", "close") else 6.0)
                 if tag == "smoke" and self.event_total:
                     digest["admission_events"] = dict(total=self.event_total, cap=10000, kept=self.event_total, capped=False)
                 rows.append(dict(run=self.mkrun(workload, ttft, makespan, digest), ttft=ttft, makespan=makespan, stress=None))
@@ -422,6 +427,45 @@ class GenerationFlow(unittest.TestCase):
         later = [e for e in self.all_enqueued if e[0] == "c0003" and e[1] == "confirm" and e[2] > config.CONFIRM_RUNS]
         self.assertTrue(later)
         self.assertEqual(max(e[2] for e in later), next(iter(self.counts_of("c0003", "confirm"))))
+
+    def test_extra_confirm_rounds_reach_a_decision_when_only_some_workloads_are_uncertain(self):
+        """Generation 18 of the first real run stood still for four hours. Noise differs per workload:
+        two of the five were uncertain, only they were given the raised count, and the completeness
+        check then demanded that count from all five."""
+        self.code_lab = None
+        self.quality = dict(A="noisy_better", B="bad")
+        uncertain = W[:2]
+        self.quality_by_workload = {w: "close" for w in W[2:]}
+        self.drive()
+        first = self.d.state["candidates"]["c0001"]
+        self.assertEqual(first["status"], "champion")
+        counts = self.runs_of("c0001", "confirm")
+        self.assertGreater(min(counts[w] for w in uncertain), config.CONFIRM_RUNS)
+        self.assertEqual({counts[w] for w in W[2:]}, {config.CONFIRM_RUNS})      # never uncertain: the basic count
+        self.assertEqual(sorted(first["confirm_more"]), sorted(uncertain))
+        raised = [e for e in self.all_enqueued if e[0] == "c0001" and e[1] == "confirm" and e[2] > config.CONFIRM_RUNS]
+        self.assertTrue(raised)
+        self.assertEqual({e[3] for e in raised}, set(uncertain))                   # asked for where needed only
+
+    def test_a_candidate_raised_before_the_raised_list_existed_is_still_judged(self):
+        """c0065 of the first real run when the fix arrived: target 10, ten rounds on two workloads, five
+        on the rest, and no list of raised workloads because the code that raised it wrote none. It is
+        judged on what it has, but not while a confirm replay of its own is still in flight."""
+        self.code_lab = None
+        self.quality = dict(A="noisy_better", B="bad")
+        self.quality_by_workload = {w: "close" for w in W[2:]}
+        feed = self.feed
+
+        def forgetting_list():
+            feed()
+            self.d.state["candidates"]["c0001"].pop("confirm_more", None)
+        self.feed = forgetting_list
+        self.drive()
+        first = self.d.state["candidates"]["c0001"]
+        self.assertEqual(first["status"], "champion")
+        counts = self.runs_of("c0001", "confirm")
+        self.assertGreater(min(counts[w] for w in W[:2]), config.CONFIRM_RUNS)
+        self.assertEqual({counts[w] for w in W[2:]}, {config.CONFIRM_RUNS})
 
     def test_the_proposers_context_lists_what_was_tried_and_why_it_stopped(self):
         """Generation 7 of the first real run proposed "drop the quantile line" a third time: the context
