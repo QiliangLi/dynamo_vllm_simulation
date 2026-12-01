@@ -104,6 +104,43 @@ class Search:
     def step(self):
         self.tick_params()
         getattr(self, "step_" + self.state["gen"]["step"])()
+        self.watch_idle()
+
+    # An active candidate always has something in flight: a replay waiting or running, or a model task
+    # running. One that waits for neither is decided in the next pass; standing that way is a defect.
+    IDLE_WARN_S = 900
+    IDLE_REPEAT_S = 3600
+    STATUS_NAMES = dict(drafting="提案中", drafted="已交付", ready="待门禁", smoke="冒烟", screen="筛选", confirm="确认",
+                        review="冠军前审查")
+
+    def watch_idle(self):
+        """Report an active candidate that has nothing in flight.
+
+        The first real run lost four and a half hours to one that nobody saw (generation 18, 2026-12-01):
+        it stood in "confirm" with no replay queued and nothing running, and the generation did not close.
+        """
+        state = self.state
+        if state.get("phase") != "run":
+            return
+        now = time.time()
+        running = [task for task, row in (state.get("tasks") or {}).items() if row.get("status") == "running"]
+        launched = {row.get("cand") for row in (state.get("active") or {}).values()}
+        for cand_id in self.active():
+            cand = self.cand(cand_id)
+            waiting = (any((cand.get("queued") or {}).values()) or cand_id in launched
+                       or any(task == "redteam_" + cand_id or (cand.get("lab") and task.endswith("_" + cand["lab"]))
+                              for task in running))
+            if waiting:
+                cand.pop("idle_since", None)
+                continue
+            since = cand.get("idle_since") or now
+            cand["idle_since"] = since
+            if now - since >= self.IDLE_WARN_S and now - (cand.get("idle_reported") or 0) >= self.IDLE_REPEAT_S:
+                cand["idle_reported"] = now
+                minutes = (now - since) / 60
+                self.d.alert("候选 %s 停在「%s」%.0f 分钟，没有任何在途的回放或模型任务：流程在等一个不会来的东西"
+                             % (cand_id, self.STATUS_NAMES.get(cand["status"], cand["status"]), minutes), level="warn")
+                self.log("candidate_idle", cand=cand_id, status=cand["status"], minutes=round(minutes))
 
     def log(self, event, **fields):
         self.d.log(event, gen=self.state["gen"]["n"], **fields)
@@ -276,6 +313,10 @@ class Search:
                 why = self.state["tasks"].get(task, {}).get("error", "") if status != "ok" else "；".join(errors)
                 cand["gateway_failure"] = status in ("error", "timeout")
                 self.reject(cand_id, "提案未完成：%s" % (why or "没有交出 card.json"))
+        # A proposal that is delivered is gated and screened at once, while the other group is still writing:
+        # the replay queue does not wait for it (section 6.1). Until now it stood idle until the last group
+        # finished, and the idle check below reported it.
+        self.advance_kind("llm")
         self.advance_kind("param")
         if not waiting:
             if gen["llm"] and all(self.cand(c).get("gateway_failure") for c in gen["llm"]):
