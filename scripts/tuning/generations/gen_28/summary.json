@@ -1,0 +1,241 @@
+{
+ "generation": 28,
+ "at": 1796120731.4287264,
+ "champion": null,
+ "ladder": 9,
+ "parallel": 1,
+ "runs": {
+  "total": 1620,
+  "ok": 1604,
+  "failed": 15
+ },
+ "tokens": {
+  "glm": {
+   "input": 6494251,
+   "output": 642307,
+   "reasoning": 1505502,
+   "calls": 58
+  },
+  "by_model": {
+   "kimi/zhipu/glm-5.4#high": {
+    "calls": 58,
+    "input": 6494251,
+    "output": 642307,
+    "reasoning": 1505502
+   }
+  },
+  "by_role": {
+   "proposer": {
+    "input": 5984601,
+    "output": 618473,
+    "calls": 56
+   },
+   "meta": {
+    "input": 509650,
+    "output": 23834,
+    "calls": 2
+   }
+  }
+ },
+ "history": [
+  {
+   "gen": 28,
+   "at": 1796120731.1919186,
+   "runs": 1620,
+   "promoted": null,
+   "best_score": 0.1289226103920496,
+   "stall": 4
+  }
+ ],
+ "meta": {
+  "allocation": null,
+  "hypotheses": [
+   {
+    "family": "判重线下移：quantile < 0.75 或 heavy_needs_quantile=False",
+    "status": "refuted",
+    "priority": "low",
+    "note": "第 12 代后又提 3 次：c0092（False，720 TTFT -90.4）、c0093（0.6，720 -41.4）、c0100（0.5，720 -91.1），全部第 1 级。synthetic 远端读均值 22.94 GB/s，全入账本后串行排队压过拉伸收益。"
+   },
+   {
+    "family": "判重线上移：quantile > 0.75",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0064（0.8，5 轮）第 3 级下界 -6.38，408/720/770 回退；c0096（0.8）第 2 级 -4.1/-0.4；c0099（0.9）408 -12.8；c0103（0.95）720 -37.6。0.75 是局部最优，两侧各 4 个取值。"
+   },
+   {
+    "family": "fair_share_factor",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.5 → 408 -19.1、540 -12.4（c0086）；2.0 → 第 2 级 -3.9/-0.7（c0071）；4.0 → 408 -12.8（c0089）。加上更早的 c0008、c0020、c0004，0.5 到 4.0 全负。"
+   },
+   {
+    "family": "permit_budget_factor（响应曲线）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.707 以下 408 完成时间 -59 到 -61（c0076、c0077、c0079、c0081、c0106）；0.841 到 0.958 第 2 级，平均 TTFT -0.8 到 -4.7；1.1 第 2 级 +1.1/-0.2（c0052）；1.2 第 2 级 -4.1/-0.7（c0107）或第 3 级下界 -5.33（c0023）。11 个取值，没有一格正。"
+   },
+   {
+    "family": "max_heavy_permits",
+    "status": "refuted",
+    "priority": "low",
+    "note": "=1 → 408 完成时间 -61.7（c0044）；=2 空操作 -0.0/-0.3（c0047）；=3 第 1 级 408 TTFT -6.9（c0105，卡片自认空操作）；=4 第 1 级 720 完成时间 -1.7（c0050）。预算本身已挡住第四条，上限在 2 到 8 之间都是空操作。"
+   },
+   {
+    "family": "light_limit_factor 与 light_pick（快照路径死键）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "light_limit_factor 0.0、0.125、0.25、0.625、2.0 与 light_pick=earliest（c0056 +1.0/-0.1）都在噪声内或第 1 级。卡片 c0061：select_snapshot 不读这两个键。只有关掉快照选队它们才生效，而快照选队关掉后 c0039 已失败。"
+   },
+   {
+    "family": "headroom_factor",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.5 → 770 TTFT -19.5（c0040）；1.095 → +0.6/-0.2（c0067）；1.1 与 1.2 捆绑预算 → 第 2 级或第 3 级 408 回退（c0062、c0054）。"
+   },
+   {
+    "family": "headroom_reserve_fraction",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.0375、0.075、0.15、0.1875 第 2 级，-4.6 到 +1.2（c0072 到 c0075）；0.2 → 770 -13.7（c0013）；0.3 → 720 TTFT -23.5（c0057）；0.075 加 waiting 0.2 → -1.1/-0.1（c0102）。单调变差，没有可用区间。"
+   },
+   {
+    "family": "all_over_pick",
+    "status": "refuted",
+    "priority": "low",
+    "note": "native → 第 1 级 -14.6（c0045，c0095 重复不回放）；smallest → 720 完成时间 -3.4（c0058）、-1.9（c0012）；first_heavy 是参照。枚举穷尽。"
+   },
+   {
+    "family": "snapshot_order=pressure",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0042 一轮 7 格超线；c0015 同向。零读取先出队，synthetic 零读取计算长约 0.33 s（卡片推算）。"
+   },
+   {
+    "family": "快照门控（重读让位、链路空闲插队、账本余量）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0055 重读只在放得下余量时排前：720 TTFT -16.6、770 -25.5；c0065 链路空闲时读取插队：第 3 级下界 -2.58，408 跑 15 轮仍 +16.8%；c0098 轻读余量取账本回复：-4.9/-0.8；c0043 快照 pressure 门控：第 0 级。快照异步不刷新，门控在单条轻读时间尺度上失真（卡片 c0043、c0065）。"
+   },
+   {
+    "family": "launch.heavy_spread 取值",
+    "status": "refuted",
+    "priority": "low",
+    "note": "枚举只有 off/5/10/100。off -1.7/-0.7；10 → 720 TTFT -17.0；100 → 540 TTFT -10.7，且第 18 代在 100 之上的 4 个调参没有一个过第 2 级。规则本身在 Rust，搜不了。"
+   },
+   {
+    "family": "routing_accounting.waiting_factor（α）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0、0.025、0.05、0.075、0.1、0.2、0.5、1.0 八个取值。0.2 到第 3 级死在 408（c0088）；0.5 第 2 级；0.075 第 1 级 coldchat 完成时间 -15.9；1.0 540 TTFT -20.3。响应不单调，全部在噪声内或为负。0.3、0.4 未测，预期同样。"
+   },
+   {
+    "family": "retry_interval_wall_s",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.001（c0046）、0.005（c0087）第 2 级噪声内；0.05（c0060）第 1 级 720 完成时间 -2.7。c0046 冒烟 denied 267 降到 217 但 TTFT 变差：拾取延迟不由 retry 计时器主导。"
+   },
+   {
+    "family": "重读槽位换序（select_snapshot 内，含等待上限、让位上限、越过次数）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "7 个变体：c0019 第 3 级 -1.45；c0030 第 1 级；c0090 +1.7/-0.8；c0094 -0.5/-0.3；c0097 +1.7/-0.2；c0101 第 1 级 408 -7.1；c0104 -0.2/-0.4。408 的 A 类大小全同，换序在 408 是空操作，而 408 是第 3 级的钉子格；synthetic 上 2 轮收益 -2.9 到 +3.9 点，噪声带 8%。"
+   },
+   {
+    "family": "轻读换序与整体 SJF",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0022 下界 -2.61；c0034、c0038 第 2 级；c0049 全体按字节 SJF：408 冒烟 TTFT +19.9% 但完成时间 -11.6%、空转 10.15 s，540 事件 10219 条第 0 级；c0061 按服务时间 SJF：回放 RunError。TTFT 升、完成时间降在长作业所在负载，且事件数超线。"
+   },
+   {
+    "family": "许可释放时机（读取完成即释放）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "不是性能问题：code_map.md 第 3 节第 3 条，许可不能在首 token 之前释放，释放原因必须是 first_token，冻结校验逐事件检查。0 个候选尝试过，现在不需要尝试。"
+   },
+   {
+    "family": "路由信号换成全部等待条数（queue_length 或 count × route）",
+    "status": "open",
+    "priority": "medium",
+    "note": "机制地图 0 格；route 只试过 waiting_heavies（α 家族已关死）。Python 侧 sim/stack/routing_accounting.py、async_score.py 的 ScoreClient 可改。路由项杠杆大（c0025 α=1.0 让 540 TTFT -20.3）。待验证：Python 侧发什么、Rust 是否重算。预期效应小，先冒烟 540。"
+   },
+   {
+    "family": "实测速率或拉伸的闭环账本（bandwidth_permits 关、自记在读需求）",
+    "status": "open",
+    "priority": "medium",
+    "note": "机制地图 0 格。code_map.md 第 3 节给出路径：关掉 bandwidth_permits，在账本里另记在读需求决定扣住谁，正式许可仍走第 1 到 10 条。信号来源：acquire 时刻约等于开始读取，首 token 约等于读取结束（第 5 节）。风险：408 的 A 类大小全同，实测与名义接近时在 408 是空操作；更多被拒会撞 540 事件线（c0049 10219 条）。"
+   },
+   {
+    "family": "账本按实例分桶或公平性约束",
+    "status": "open",
+    "priority": "low",
+    "note": "机制地图 0 格。408 的 A 类大小全同，对同大小作业任何不空转的顺序平均等待相同（排队论事实），预期 408 TTFT 无收益，只影响尾部。只在 synthetic 重读字节方差大时可能有收益，方差待验证。"
+   },
+   {
+    "family": "逐层预取深度（第二梯队）",
+    "status": "open",
+    "priority": "high",
+    "note": "0 个候选碰过。现在是提前一层、16 层（code_map.md 第 6 节）；文件 sim/stack/layerwise.py、layer_storage.py。408 链路利用率只有约 0.66（卡片 c0065），许可允许 2 条 A 同时在读。方向：提前层数 1 → 2，目标格 408 TTFT（冒烟约 1.63 s 以下）。风险格：720 完成时间（链路下界 28.44 s 对计算下界 26.97 s）。是否配置键待验证，大概率改覆盖层。不改请求数、读取字节、计算总量（校验第 10 条）。"
+   },
+   {
+    "family": "等待队列的基础排序（request_ordering、policy；第二梯队）",
+    "status": "open",
+    "priority": "low",
+    "note": "0 个候选碰过。文件 sim/priority.py、edf_priority.py、budget_priority.py（code_map.md 第 4 节）。基础顺序决定 select_snapshot 扫到哪条重读，与已关死的换序家族重叠。卡片 c0019：408 上「最近被跳过的在前」比「按到达先后」冒烟好 9.5%，所以往 FCFS 以外改在 408 上大概率是负的。取值列表待验证，只值一个探针。"
+   },
+   {
+    "family": "第 2 级对小效应是抛硬币",
+    "status": "tested",
+    "priority": "high",
+    "note": "全程 43 个死在第 2 级「方向不全对」，通过 9 个，通过率 9/52；第 12 代后 4/37。33 个新例里平均 TTFT 改进最大 +2.5%，完成时间最大 +0.6%。流程规则不变：预测 < +5% TTFT 且 < +3% 完成时间的不提交。"
+   },
+   {
+    "family": "过第 3 级需要的量级",
+    "status": "tested",
+    "priority": "high",
+    "note": "9 个到第 3 级，0 个过。下界：c0019 -1.45、c0022 -2.61、c0054 -3.89、c0065 -2.58、c0088 -3.81、c0023 -5.33、c0064 -6.38、c0003 -20.37。半宽约 2.3 到 3.5 个百分点，点估计要 ≥ 约 +3%；迄今最高约 +0.9%（c0019）。7/9 被 408 回退标记。"
+   },
+   {
+    "family": "408 TTFT 参照偏乐观（第 3 级钉子格）",
+    "status": "tested",
+    "priority": "high",
+    "note": "性能观察：第 2 级 33 个候选的 408 TTFT 相对 light 中位数约 +17.9%，参照 +19.4%，只有 2 个不低于参照；c0064 在 408 上决策与参照相同，5 轮 +17.5%，估算比参照差 2.3%。推断：参照 3 轮均值在分布乐观端，408 中性的候选到第 3 级约一半概率被判回退。结论：机制必须在 408 上有真实收益。"
+   },
+   {
+    "family": "408 中性候选在第 1 级是抛硬币",
+    "status": "tested",
+    "priority": "medium",
+    "note": "可证明 408 空操作的 1 轮候选 4 个（c0050、c0101、c0103、c0105），2 个死在 408 TTFT（-7.1、-6.9，淘汰线 6.7），1 个 -5.1。墙钟重试间隔使仿真不可复现（卡片 c0101）。规则：预期 408 中性的不提交。"
+   },
+   {
+    "family": "第 0 级自伤（事件上限、受保护函数、重复、运行时错误）",
+    "status": "tested",
+    "priority": "high",
+    "note": "全程 9/106。新增 c0049（540 事件 10219）、c0061（回放 RunError，加了提示字段与新配置键，原因待验证）、c0091（改 patch_schedule）、c0095（与 c0045 重复）。"
+   },
+   {
+    "family": "上下文表截断导致重复",
+    "status": "tested",
+    "priority": "medium",
+    "note": "gen_24 context_A.md「已试过的候选」只列 c0074 到 c0103，更早的不可见。第 20 到 24 代至少 10 个槽位是已试取值的重复（c0092、c0093、c0095、c0096、c0099、c0100、c0103、c0106、c0107 等）。"
+   },
+   {
+    "family": "调参模板卡片",
+    "status": "tested",
+    "priority": "high",
+    "note": "第 12 到 24 代 52 个只改取值，第 18 代一代 21 个；卡片没有逐负载预测。0 个过第 3 级。规则：改动能写成「改一个或几个取值」的不收。"
+   },
+   {
+    "family": "对 light 的排行榜不是进度信号",
+    "status": "tested",
+    "priority": "low",
+    "note": "排行榜前 12 名排序分 +9.6 到 +11.1 都高于参照的 +9.5，全部 rejected。多数是 2 轮筛选对 3 轮参照，不能用来判断「接近过线」。"
+   },
+   {
+    "family": "参照均值自身晃动（coldchat 与 408 的完成时间）",
+    "status": "open",
+    "priority": "low",
+    "note": "5 轮候选 coldchat 完成时间相对 light +4.4 到 +7.3，参照 +8.0；第 12 代后 2 轮候选 408 完成时间多在 +1.0 到 +4.7，参照 +2.5。在噪声带内，只是解释「方向不全对」时的提醒。"
+   }
+  ]
+ }
+}
