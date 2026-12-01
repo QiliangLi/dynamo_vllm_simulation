@@ -15,6 +15,7 @@ candidate past level 2, the meta-strategist reviews once (step meta).
 ``Search.step`` advances by one unit of work and returns; it is safe to call it again after a crash.
 """
 import json
+import re
 import shutil
 import statistics
 import sys
@@ -91,6 +92,31 @@ def finding_text(item):
                      if item.get(key)), json.dumps(item, ensure_ascii=False))
         return "%s：%s" % (head, body) if head else str(body)
     return str(item)
+
+
+# What ``evaluator.clearly_worse`` prints for one level-1 failure: workload, metric, how much worse, the line.
+LEVEL1_ITEM = re.compile(r"^(.+?) 的(平均 TTFT|完成时间)低了 ([\d.]+)%（噪声带 ([\d.]+)%）$")
+
+
+def level1_wording(items, bands):
+    """The level-1 failures with the noise band named as well as the line.
+
+    The frozen evaluator compares with the band times the level-1 factor and prints that line under the
+    label "noise band": 1.6% for a workload whose band is 0.8%. Proposers read these reasons in the
+    tried-candidates table, and a metric shown at twice its noise reads as one where more is luck.
+    """
+    out = []
+    for item in items:
+        match = LEVEL1_ITEM.match(item)
+        band = ((bands.get(match.group(1)) or {}).get("ttft" if match.group(2) == "平均 TTFT" else "makespan")
+                if match else None)
+        if band is None:
+            out.append(item)
+            continue
+        out.append("%s 的%s低了 %s%%（噪声带 %.1f%%，第 1 级的线是它的 %.0f 倍：%.1f%%）"
+                   % (match.group(1), match.group(2), match.group(3), 100 * band,
+                      config.LEVEL1_NOISE_MULTIPLE, float(match.group(4))))
+    return out
 
 
 class Search:
@@ -512,12 +538,14 @@ class Search:
                 self.enqueue_level1(cand_id)
                 return False
             results = evaluator.workload_result(reference, series(cand.get("runs"), "screen"))
-            bands = {w: {m: value * config.LEVEL1_NOISE_MULTIPLE for m, value in row.items()}
-                     for w, row in (self.state.get("noise_bands") or {}).items()}
+            raw = self.state.get("noise_bands") or {}
+            bands = {w: {m: value * config.LEVEL1_NOISE_MULTIPLE for m, value in row.items()} for w, row in raw.items()}
             bad = evaluator.clearly_worse(results, bands)
-            cand.update(level=1, score=evaluator.total_score(results), level1=dict(reference=incumbent, results=results, rejected=bad))
+            cand.update(level=1, score=evaluator.total_score(results),
+                        level1=dict(reference=incumbent, results=results, rejected=level1_wording(bad, raw)))
             if bad:
-                return self.reject(cand_id, "第 1 级淘汰（参照 %s）：%s" % (incumbent or "默认策略", "；".join(bad)[:600]))
+                return self.reject(cand_id, "第 1 级淘汰（参照 %s）：%s" % (
+                    incumbent or "默认策略", "；".join(level1_wording(bad, raw))[:600]))
             cand["level1_done"] = True
             self.log("candidate_passed_level", cand=cand_id, level=1, reference=incumbent)
             self.enqueue(cand_id, "screen", config.SCREEN_RUNS)
