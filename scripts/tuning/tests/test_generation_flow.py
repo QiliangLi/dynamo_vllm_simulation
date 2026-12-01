@@ -206,9 +206,16 @@ class GenerationFlow(unittest.TestCase):
 
     def drive(self, limit=600, generations=1):
         search = Search(self.d)
+        marked = set()
         for _ in range(limit):
             search.step()
             json.dumps(self.d.state)  # the state is JSON on disk; a tuple key crashed the daemon once
+            # ``watch_idle`` marks an active candidate that waits for nothing. One step of that is a hand-off
+            # (a proposal is created, its task starts in the next pass); two steps in a row would be a
+            # candidate waiting for something that never comes, as generation 18 of the first real run did.
+            idle = {c for c in search.active() if "idle_since" in self.d.state["candidates"][c]}
+            self.assertFalse(idle & marked, "nothing in flight for two steps: %s" % sorted(idle & marked))
+            marked = idle
             self.feed()
             if len(self.d.state.get("history") or []) >= generations:
                 return
@@ -599,6 +606,43 @@ class GenerationFlow(unittest.TestCase):
         # A candidate with code is judged on its code: same settings, still replayed.
         self.assertEqual(self.d.state["runs_by_kind"]["llm"] >= 0, True)
 
+    def test_an_active_candidate_with_nothing_in_flight_is_reported(self):
+        """Generation 18 of the first real run stood still for four and a half hours on a candidate that
+        waited for nothing: no replay queued or running, no model task. The flow says so after a quarter
+        of an hour, and repeats it hourly."""
+        search = Search(self.d)
+        state = self.d.state
+        state["gen"] = dict(n=1, step="pipeline", opened=True, llm=["c0001"], param=[], promoted=None, passed2=False)
+        state["candidates"]["c0001"] = dict(id="c0001", kind="llm", status="confirm", gen=1, runs={}, queued={})
+        search.watch_idle()
+        self.assertEqual(state["alerts"], [])
+        idle = state["candidates"]["c0001"]["idle_since"]
+        # A quarter of an hour with nothing in flight: reported with the status it stands in.
+        state["candidates"]["c0001"]["idle_since"] = idle - Search.IDLE_WARN_S
+        search.watch_idle()
+        self.assertEqual(len(state["alerts"]), 1)
+        self.assertIn("c0001 停在「确认」15 分钟", state["alerts"][0]["text"])
+        # Something in flight, or a model task running for it: the clock starts again when it ends.
+        state["candidates"]["c0001"]["queued"]["confirm|408"] = 1
+        search.watch_idle()
+        self.assertNotIn("idle_since", state["candidates"]["c0001"])
+        state["candidates"]["c0001"]["queued"].clear()
+        state["tasks"]["redteam_c0001"] = dict(status="running", role="redteam")
+        state["candidates"]["c0001"].update(status="review", idle_since=time.time() - 2 * Search.IDLE_WARN_S)
+        search.watch_idle()
+        self.assertEqual(len(state["alerts"]), 1)
+        del state["tasks"]["redteam_c0001"]
+        self.assertNotIn("idle_since", state["candidates"]["c0001"])   # the clock started again when the task ended
+        state["candidates"]["c0001"].update(idle_since=time.time() - Search.IDLE_WARN_S, idle_reported=time.time() - Search.IDLE_REPEAT_S)
+        search.watch_idle()                                          # idle again, and an hour since it was last said
+        self.assertEqual(len(state["alerts"]), 2)
+        # Not while the daemon is paused: then nothing is in flight by design.
+        state["alerts"].clear()
+        state["phase"] = "paused"
+        state["candidates"]["c0001"].update(idle_since=time.time() - 3 * Search.IDLE_REPEAT_S, idle_reported=0)
+        search.watch_idle()
+        self.assertEqual(state["alerts"], [])
+
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
         the workers' load records (p625_720 with plain TFS measured 12264)."""
@@ -661,10 +705,13 @@ class GenerationFlow(unittest.TestCase):
         self.assertGreaterEqual(calls["proposer_g1_A"], 4)
         self.assertGreaterEqual(calls["proposer_g1_B"], 7)
         # Both were screened; the later one is judged against the champion in place when it gets there,
-        # which is the earlier one, and does not replace it without beating it.
+        # which is the earlier one, and does not replace it without beating it. The first proposal is
+        # screened while the second is still being written, so the second meets it as the reference at
+        # level 3; one that got to the review before the first was promoted meets it there.
         self.assertEqual(len(state["champion_history"]), 1)
         later = [c for c in first if c != state["champion"]][0]
-        self.assertIn("冠军已更替为 %s" % state["champion"], state["candidates"][later]["reason"])
+        self.assertEqual(state["candidates"][later]["status"], "rejected")
+        self.assertIn(state["champion"], state["candidates"][later]["reason"])
 
     def test_overlay_files_written_one_directory_too_deep_are_moved_before_the_gate(self):
         """Proposers cannot delete what they wrote, so the gate kept refusing the misplaced copies."""
