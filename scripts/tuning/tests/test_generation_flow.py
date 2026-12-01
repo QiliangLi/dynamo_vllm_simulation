@@ -29,8 +29,11 @@ QUALITY = dict(good=(0.8, 0.9), mild=(0.9, 0.95), bad=(1.3, 1.2), flat=(0.9, 1.0
               # Clearly better and tight: never uncertain, but not enough to carry the total on its own.
               close=(0.92, 0.92),
               # Rounds that alternate: the two-round mean is clearly better than a mild champion's, the
-              # five-round mean is not (noisy_worse) or is better but uncertain (noisy_better).
-              noisy_worse=((0.7, 0.7, 1.4, 1.4, 1.4), 0.98), noisy_better=((0.4, 0.9, 1.15, 1.15, 1.15), 0.9))
+              # five-round mean is not (noisy_worse) or is better but uncertain on five rounds and settled
+              # on ten (noisy_better).
+              noisy_worse=((0.7, 0.7, 1.4, 1.4, 1.4), 0.98), noisy_better=((0.5, 0.9, 1.1, 1.1, 1.1), 0.9),
+              # The same, spread wider: uncertain on five rounds and on ten, settled on fifteen.
+              wide=((0.3, 0.9, 1.2, 1.2, 1.2), 0.9))
 DIGEST = dict(overload=dict(overload_s=4.0, near_overload_s=1.0, peak_demand_GBs=40.0, link_utilization=0.7,
                             layer_overload_s=3.0, saturated_s=2.0, read_stretch_median=2.0, read_stretch_p95=8.0,
                             link_time_s=5.0, transfer_span_s=7.0),
@@ -174,8 +177,12 @@ class GenerationFlow(unittest.TestCase):
             (folder / "overlay" / "sim" / "stack" / "read_admission.py").write_text(FROZEN + "\nBUDGET = 1\n", encoding="utf-8")
             (folder / "tests" / "test_scale_invariance.py").write_text("import unittest\n", encoding="utf-8")
 
-    def feed(self):
-        """Turn every enqueued replay into a finished run with the candidate's quality."""
+    def feed(self, reference=True):
+        """Turn every enqueued replay into a finished run with the candidate's quality.
+
+        Rounds of the reference (``tick_reference``) finish like the arms' runs at stage 0, repeating the
+        arm's first values so that its mean stays where it was; ``reference=False`` holds them back.
+        """
         while self.enqueued:
             cand_id, tag, rounds, workload, stress = self.enqueued.pop(0)
             cand = self.d.state["candidates"][cand_id]
@@ -199,10 +206,19 @@ class GenerationFlow(unittest.TestCase):
             while len(rows) < rounds:
                 ttft = base["ttft"][len(rows) % 5] * (f_ttft[len(rows) % len(f_ttft)] if isinstance(f_ttft, tuple) else f_ttft)
                 makespan = base["makespan"][len(rows) % 5] * f_mk
-                digest = digest_with(overload=1.0 if quality in ("good", "noisy_better", "close") else 6.0)
+                digest = digest_with(overload=1.0 if quality in ("good", "noisy_better", "close", "wide") else 6.0)
                 if tag == "smoke" and self.event_total:
                     digest["admission_events"] = dict(total=self.event_total, cap=10000, kept=self.event_total, capped=False)
                 rows.append(dict(run=self.mkrun(workload, ttft, makespan, digest), ttft=ttft, makespan=makespan, stress=None))
+        if reference:
+            for run_id in [rid for rid in self.d.state["queue"]
+                           if read_json(self.tmp / "runs" / rid / "spec.json").get("tag") == "factory"]:
+                self.d.state["queue"].remove(run_id)
+                spec = read_json(self.tmp / "runs" / run_id / "spec.json")
+                row = self.d.state["factory"][spec["arm"]][spec["workload"]]
+                index = len(row["ttft"]) % 3
+                self.d.collect(run_id, dict(status="done", summary=dict(mean_ttft_s=row["ttft"][index], makespan_s=row["makespan"][index]),
+                                            digest=digest_with()))
 
     def drive(self, limit=600, generations=1):
         search = Search(self.d)
@@ -255,7 +271,7 @@ class GenerationFlow(unittest.TestCase):
         self.assertEqual(self.counts_of(bad, "screen"), {1})
         self.assertIn("第 1 级淘汰", state["candidates"][bad]["reason"])
         # The band and the line (the band times the level-1 factor): the evaluator's text shows the line alone.
-        self.assertIn("408 的平均 TTFT低了 30.0%（噪声带 6.0%，第 1 级的线是它的 2 倍：12.0%）", state["candidates"][bad]["reason"])
+        self.assertRegex(state["candidates"][bad]["reason"], r"408 的平均 TTFT低了 30\.\d%（噪声带 6\.0%，第 1 级的线是它的 2 倍：12\.0%）")
         self.assertEqual(state["candidates"][bad]["level"], 1)
         self.assertEqual(len(state["champion_history"]), 1)
         self.assertEqual(len(state["history"]), 1)
@@ -442,7 +458,7 @@ class GenerationFlow(unittest.TestCase):
         two of the five were uncertain, only they were given the raised count, and the completeness
         check then demanded that count from all five."""
         self.code_lab = None
-        self.quality = dict(A="noisy_better", B="bad")
+        self.quality = dict(A="wide", B="bad")
         uncertain = W[:2]
         self.quality_by_workload = {w: "close" for w in W[2:]}
         self.drive()
@@ -461,7 +477,7 @@ class GenerationFlow(unittest.TestCase):
         on the rest, and no list of raised workloads because the code that raised it wrote none. It is
         judged on what it has, but not while a confirm replay of its own is still in flight."""
         self.code_lab = None
-        self.quality = dict(A="noisy_better", B="bad")
+        self.quality = dict(A="wide", B="bad")
         self.quality_by_workload = {w: "close" for w in W[2:]}
         feed = self.feed
 
@@ -615,12 +631,26 @@ class GenerationFlow(unittest.TestCase):
         search = Search(self.d)
         state = self.d.state
         state["gen"] = dict(n=1, step="pipeline", opened=True, llm=["c0001"], param=[], promoted=None, passed2=False)
-        state["candidates"]["c0001"] = dict(id="c0001", kind="llm", status="confirm", gen=1, runs={}, queued={})
+        state["candidates"]["c0001"] = dict(id="c0001", kind="llm", status="screen", gen=1, runs={}, queued={})
         search.watch_idle()
         self.assertEqual(state["alerts"], [])
         idle = state["candidates"]["c0001"]["idle_since"]
         # A quarter of an hour with nothing in flight: reported with the status it stands in.
         state["candidates"]["c0001"]["idle_since"] = idle - Search.IDLE_WARN_S
+        search.watch_idle()
+        self.assertEqual(len(state["alerts"]), 1)
+        self.assertIn("c0001 停在「筛选」15 分钟", state["alerts"][0]["text"])
+        # A candidate at level 3 that waits for rounds of the reference is waiting for something.
+        state["alerts"].clear()
+        state["candidates"]["c0001"].update(status="confirm", idle_since=time.time() - Search.IDLE_WARN_S, idle_reported=0)
+        search.watch_idle()
+        self.assertEqual(state["alerts"], [])
+        for row in state["factory"]["snapshot-tfs"].values():
+            row["ttft"] = row["ttft"] * config.MAX_CONFIRM_RUNS
+            row["makespan"] = row["makespan"] * config.MAX_CONFIRM_RUNS
+        search.watch_idle()                                          # the wait ended: the clock starts now
+        self.assertLess(time.time() - state["candidates"]["c0001"]["idle_since"], 60)
+        state["candidates"]["c0001"]["idle_since"] = time.time() - Search.IDLE_WARN_S
         search.watch_idle()
         self.assertEqual(len(state["alerts"]), 1)
         self.assertIn("c0001 停在「确认」15 分钟", state["alerts"][0]["text"])
@@ -697,6 +727,41 @@ class GenerationFlow(unittest.TestCase):
             self.assertIn("- 第 %d 级：%s" % (rung, config.LADDER[rung]), context)
         self.assertNotIn("第 8 级", context)
         self.assertIn("不是提案方向", context)
+
+    def test_the_reference_gets_as_many_rounds_as_a_level3_decision_needs(self):
+        """Stage 0 measures three rounds of each factory arm; a level-3 decision compared them with five to
+        fifteen rounds of a candidate. In the first real run each of the first nine candidates to reach level
+        3 read 0.3–3.3% worse than spread5 on 408, and nowhere else so consistently: the three-round mean
+        carried a sampling error of about 2%."""
+        self.code_lab = None
+        search = Search(self.d)
+        state = self.d.state
+        good = "c0001"
+        # The candidate has all five rounds and the stress suite; the reference is still the three rounds of
+        # stage 0. It waits, with nothing in flight of its own, and is not reported as idle.
+        for _ in range(400):
+            search.step()
+            self.feed(reference=False)
+            if min(self.runs_of(good, "confirm").values()) >= config.CONFIRM_RUNS and len(state["candidates"][good]["attack_specs"]) == len(config.STRESS_SPECS):
+                break
+        self.assertEqual(state["candidates"][good]["status"], "confirm")
+        self.assertNotIn("decision", state["candidates"][good])
+        self.assertNotIn("idle_since", state["candidates"][good])
+        # Rounds of the reference arrive when the machine has nothing else to do; then the candidate is judged.
+        self.assertEqual(max(self.reference_rounds("snapshot-tfs").values()), 3)
+        for _ in range(600):
+            search.step()
+            self.feed()
+            if state.get("history"):
+                break
+        self.assertEqual(state["champion"], good)
+        self.assertEqual({len(row["ttft"]) for row in state["factory"]["snapshot-tfs"].values()}, {config.MAX_CONFIRM_RUNS})
+        self.assertEqual({len(row["ttft"]) for row in state["factory"]["bandwidth"].values()}, {3})   # only the reference arm
+        self.assertIn("补测到 15 轮", state["operator_notes"][0]["text"])
+        self.assertTrue(any("补测到 15 轮" in a["text"] for a in state["alerts"]))
+
+    def reference_rounds(self, arm):
+        return {w: len(row["ttft"]) for w, row in self.d.state["factory"][arm].items()}
 
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
