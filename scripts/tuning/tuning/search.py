@@ -22,6 +22,7 @@ import statistics
 import sys
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 
 from . import config, evaluator, gates, param_search, roles, wsl
@@ -304,22 +305,83 @@ class Search:
     # ------------------------------------------------------------ the reference's rounds
 
     def reference_arm(self):
-        """The factory arm a candidate is measured against, while there is no champion: (arm, spec) or None."""
+        """The factory arm a candidate is measured against while there is no champion: (arm, spec) or None.
+
+        Pinned the first time it is asked for (``state["reference_arm"]``; a person may set it through
+        ``requests/reference_arm.json``). Not "the best of the moment": stage 0 tells the six arms apart
+        with three rounds each, and the top three lay within one point of each other (spread5 9.4,
+        spread100 8.4, snapshot-tfs 8.1 against light). One more round of spread5 on 2026-12-01 moved its
+        score under the others', and a reference that follows the leader changes with every round.
+        """
         if self.state.get("champion"):
             return None
-        best = best_factory(self.state)
-        spec = config.FACTORY_ARMS.get(best["arm"]) if best else None
-        if spec and spec.get("needs") and spec["needs"] not in self.capabilities():
+        name = self.state.get("reference_arm")
+        if not name:
+            best = best_factory(self.state)
+            if not best:
+                return None
+            name = self.state["reference_arm"] = best["arm"]
+            self.log("reference_pinned", arm=name)
+        spec = config.FACTORY_ARMS.get(name)
+        if not spec or (spec.get("needs") and spec["needs"] not in self.capabilities()):
             return None
-        return (best["arm"], spec) if spec else None
+        if min(self.reference_rounds(name).values()) < 1:
+            return None
+        return name, spec
 
     def reference_rounds(self, arm):
         return {w: len(((self.state["factory"].get(arm) or {}).get(w) or {}).get("ttft") or []) for w in config.WORKLOADS}
+
+    def reference_missing(self):
+        """{workload: rounds of the reference still to arrive}, not counting those in flight."""
+        arm = self.reference_arm()
+        if not arm:
+            return {}
+        name = arm[0]
+        state = self.state
+        tracked = state.setdefault("reference_runs", {})
+        for run_id in [r for r in tracked if r not in state["queue"] and r not in state["active"]]:
+            del tracked[run_id]                      # collected (or replaced): its round has arrived or never will
+        inflight = Counter(tracked.values())
+        rounds = self.reference_rounds(name)
+        return {w: max(0, config.MAX_CONFIRM_RUNS - rounds[w] - inflight.get(w, 0)) for w in config.WORKLOADS}
 
     def reference_short(self):
         """True while a level-3 decision has to wait for rounds of the reference."""
         arm = self.reference_arm()
         return bool(arm) and min(self.reference_rounds(arm[0]).values()) < config.MAX_CONFIRM_RUNS
+
+    def queue_reference(self, missing):
+        """Queue rounds of the reference, {workload: count}; nothing for an empty or all-zero mapping."""
+        arm = self.reference_arm()
+        if not arm:
+            return []
+        name, spec = arm
+        state = self.state
+        if not state.get("reference_note"):
+            state["reference_note"] = True
+            text = "参照 %s 原有 %d 轮，补测到 %d 轮后再做第 3 级的判定：3 轮均值的抽样误差约 2%%，只够给各档排名。平时只在机器空闲时排，候选等到它时把剩余轮次直接排进队列" % (
+                name, min(self.reference_rounds(name).values()), config.MAX_CONFIRM_RUNS)
+            state.setdefault("operator_notes", []).append(dict(at=time.strftime("%Y-%m-%dT%H:%M:%S"), text=text))
+            self.d.alert(text, level="warn")
+        policy = copy.deepcopy(spec["policy"])
+        if spec.get("heavy_spread") and "launch" not in policy:
+            policy["launch"] = dict(heavy_spread=spec["heavy_spread"])
+        wanted = {w: n for w, n in missing.items() if n > 0}
+        ids = []
+        for index in range(max(wanted.values())):
+            for workload, count in wanted.items():      # round by round: no workload waits for another's twelve
+                if index < count:
+                    run_id = self.d.new_run(workload, name, "factory", policy=policy, exclusive=True)
+                    state.setdefault("reference_runs", {})[run_id] = workload
+                    self.log("reference_round_queued", arm=name, workload=workload, run=run_id,
+                             rounds=self.reference_rounds(name)[workload] + index + 1, target=config.MAX_CONFIRM_RUNS)
+                    ids.append(run_id)
+        return ids
+
+    def fill_reference(self):
+        """What the reference still lacks, queued now: a candidate at level 3 is waiting for it."""
+        self.queue_reference(self.reference_missing())
 
     def tick_reference(self):
         """With the machine otherwise idle, one more round of the reference while it is a factory arm.
@@ -328,36 +390,20 @@ class Search:
         spread5 on 408 lay 0.9% apart where 2–3% is the usual round-to-round spread, so the mean carried a
         sampling error of about 2%: each of the first nine candidates to reach level 3 in the first real
         run (2026-11-30 to 12-01) read 0.3–3.3% worse than it on 408, and nowhere else so consistently.
-        A level-3 decision now waits for MAX_CONFIRM_RUNS rounds of the reference (``at_confirm``). One
-        run at a time, and only when nothing else waits for the machine: candidates are never delayed
-        by it before that decision.
+        A level-3 decision waits for MAX_CONFIRM_RUNS rounds of the reference (``at_confirm``), and fills
+        the rest of them at once when it has to; before that, rounds come only when nothing else waits.
+        (In the first real run the trickle got about one run in eight: two hours bought five rounds.)
         """
-        state = self.state
-        if state["phase"] != "run" or self.d.busy():
+        if self.state["phase"] != "run" or self.d.busy():
             return
-        arm = self.reference_arm()
-        if not arm:
+        missing = self.reference_missing()
+        if not any(missing.values()):
             return
-        name, spec = arm
-        rounds = self.reference_rounds(name)
-        short = [w for w in config.WORKLOADS if rounds[w] < config.MAX_CONFIRM_RUNS]
-        if not short:
-            return
-        if not state.get("reference_note"):
-            state["reference_note"] = True
-            text = "参照 %s 原有 %d 轮，补测到 %d 轮后再做第 3 级的判定：3 轮均值的抽样误差约 2%%，只够给各档排名" % (
-                name, min(rounds.values()), config.MAX_CONFIRM_RUNS)
-            state.setdefault("operator_notes", []).append(dict(at=time.strftime("%Y-%m-%dT%H:%M:%S"), text=text))
-            self.d.alert(text, level="warn")
-        policy = copy.deepcopy(spec["policy"])
-        if spec.get("heavy_spread"):
-            policy["launch"] = dict(heavy_spread=spec["heavy_spread"])
-        # The workload with the fewest rounds first, so the shortest questions are answered first.
+        rounds = self.reference_rounds(self.reference_arm()[0])
         order = list(config.WORKLOADS)
-        workload = min(short, key=lambda w: (rounds[w], order.index(w)))
-        self.d.new_run(workload, name, "factory", policy=policy, exclusive=True)
-        self.log("reference_round_queued", arm=name, workload=workload, rounds=rounds[workload] + 1,
-                 target=config.MAX_CONFIRM_RUNS)
+        # The workload with the fewest rounds first, so the shortest questions are answered first.
+        fewest = min((w for w in missing if missing[w]), key=lambda w: (rounds[w], order.index(w)))
+        self.queue_reference({fewest: 1})
 
     # ------------------------------------------------------------ open
 
@@ -430,6 +476,10 @@ class Search:
         notes = ["card.json 的字段：name、tier（整数，0 表示只用核心范围）、mechanism（signal/action/timing/feedback 四个列表，标签见上下文的机制地图）、"
                  "params（对象，键是 policy.json 里的点路径；数值参数给 value/min/max，枚举和布尔参数给 value/choices）、"
                  "causal、signature（列表，每项 workload/metric/direction）、failure、protection。",
+                 "tier 不是停滞阶梯的级数：只用核心范围写 0；覆盖层改了第二梯队某一项的文件时，写这一项的序号——"
+                 "1 是逐层预取深度（sim/stack/layerwise.py、layer_storage.py），2 是等待队列的基础排序（sim/priority.py、"
+                 "sim/stack/edf_priority.py、budget_priority.py 与配置键 request_ordering、policy）。没放开的那几项不能写。"
+                 "第 25 代两个提案都改了预取深度：一个把 tier 写成 4，另一个的自测冒烟按核心范围下发，都没有跑成。",
                  "signature 每项：workload 只能是 408、540、synthetic720、synthetic770、coldchat540 或 *；metric 只能是这些名字之一，"
                  "不要带小节前缀（写 overload_s，不写 overload.overload_s；写 denied，不写 permits.denied_count）：%s；direction 只能是 down、up 或 flat。"
                  % "、".join(config.SIGNATURE_METRICS),
@@ -651,8 +701,10 @@ class Search:
                     flagged = [name for name, row in stress_results(self.state, cand).items() if row["regresses"]]
                     self.enqueue(cand_id, "attack", config.ATTACK_RUNS, workloads=flagged, stress=True)
                 return False
-        # Round for round with the candidate: the decision waits for the reference's rounds (``tick_reference``).
+        # Round for round with the candidate: the decision waits for the reference's rounds, and asks for
+        # what is missing now (``tick_reference`` trickles them in while nobody waits).
         if self.reference_short():
+            self.fill_reference()
             return False
         if not self.confirm_rounds_complete(cand):
             return False

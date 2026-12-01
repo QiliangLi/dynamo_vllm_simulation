@@ -344,6 +344,15 @@ def export(out, export_dir, summary, run_digest, payload):
 
 def run(spec_path):
     spec = read_json(spec_path)
+    # The scope first, before anything is created. A run refused here leaves no directory behind, and the
+    # second launch of the same run id (the orchestrator retries once) says why instead of dying on
+    # `File exists`. The first real run lost a proposal that way (2026-12-01): a smoke with second-tier
+    # files was launched with tier 0, and its retry reported the leftover directory, not the scope.
+    max_tier = int(spec.get("max_tier") or 0)
+    bad = scope.check_overlay_paths(overlay_files(spec.get("overlay")), max_tier) \
+        or scope.check_policy(spec.get("policy") or {}, max_tier)
+    if bad:
+        raise RunError("outside the open scope (max_tier=%d): %s" % (max_tier, bad))
     out = Path(spec["out"])
     out.mkdir(parents=True, exist_ok=False)
     started = time.time()
