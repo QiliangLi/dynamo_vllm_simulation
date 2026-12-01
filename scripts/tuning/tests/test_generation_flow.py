@@ -800,10 +800,13 @@ class GenerationFlow(unittest.TestCase):
             row["makespan"] = [value * 0.9 for value in row["makespan"]] * 5
         search = Search(self.d)
         self.assertEqual(search.reference_arm()[0], "snapshot-tfs")
+        self.assertEqual(report.reference_series(state)[1], "factory:snapshot-tfs")   # every comparison follows the pin
+        self.assertEqual(report.best_factory(state)["arm"], "snapshot-tfs")
         # A person names the arm through a request; an unknown name is refused and said.
         write_json(self.tmp / "requests" / "reference_arm.json", dict(arm="bandwidth", note="第 0 代的排名不可靠"))
         self.d.take_requests()
         self.assertEqual(search.reference_arm()[0], "bandwidth")
+        self.assertEqual(report.reference_series(state)[1], "factory:bandwidth")
         self.assertIn("参照钉在出厂档 bandwidth：第 0 代的排名不可靠", [n["text"] for n in state["operator_notes"]])
         write_json(self.tmp / "requests" / "reference_arm.json", dict(arm="no-such-arm"))
         self.d.take_requests()

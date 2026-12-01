@@ -218,12 +218,25 @@ def factory_scores(state):
 
 
 def best_factory(state):
+    """The factory arm everything is measured against: the pinned one, else the best score.
+
+    Pinned by the flow the first time it needs an arm (``Search.reference_arm``), because the arms are told
+    apart with three rounds each and the leading one changed twice in an afternoon on 2026-12-01. Every
+    comparison goes through here — levels 1 to 3, "not weaker than the factory", the digests — so the
+    rounds the flow adds to the pinned arm are the rounds the candidates are judged against. (For three
+    generations they were not: the rounds went to spread5, the comparisons stayed with the leader.)
+    """
     rows = factory_scores(state)
+    pinned = state.get("reference_arm")
+    for row in rows:
+        if row["arm"] == pinned:
+            return row
     return rows[0] if rows else None
 
 
 def reference_series(state):
-    """What a candidate must beat: the champion's confirmed runs, else the best factory arm, else the baseline.
+    """What a candidate must beat: the champion's confirmed runs, else the factory arm in place (pinned, see
+    ``best_factory``), else the baseline.
 
     Returns (series, incumbent): incumbent is the champion's id, "factory:<arm>", or None for the baseline.
     """
