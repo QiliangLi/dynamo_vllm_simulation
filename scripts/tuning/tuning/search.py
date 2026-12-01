@@ -474,14 +474,7 @@ class Search:
 
     def same_settings(self, cand_id):
         """An earlier, finished candidate whose policy is exactly this one's, or None."""
-        key = param_search.policy_key(self.cand(cand_id).get("policy"))
-        if key == "{}":
-            return None
-        for other in self.state["candidates"].values():
-            if other["id"] != cand_id and other.get("policy") and param_search.policy_key(other["policy"]) == key \
-                    and other.get("status") in ("rejected", "stuck", "champion", "retired"):
-                return other
-        return None
+        return param_search.settings_twin(self.state, self.cand(cand_id).get("policy"), skip=cand_id)
 
     def at_smoke(self, cand_id):
         cand = self.cand(cand_id)

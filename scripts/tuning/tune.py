@@ -31,7 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from tuning import config, daemon as core, gates, report, roles, wsl  # noqa: E402
+from tuning import config, daemon as core, gates, param_search, report, roles, wsl  # noqa: E402
 from tuning.store import Store, read_json, write_json  # noqa: E402
 
 # The daemon commits generation summaries and champions in its own worktree of this branch; the user's
@@ -382,6 +382,15 @@ def cmd_gate(args):
     state = read_json(ws / "state.json") if (ws / "state.json").exists() else {}
     result = gates.static_gate(cand_dir, ws / "base", core.open_tier(state),
                               state.get("capabilities") or ["bandwidth", "snapshot"])
+    # The flow does not replay settings that an earlier candidate already ran with. Said here, the
+    # proposer can still change course; said at the gate in the flow, the candidate is simply out.
+    # (Generation 21 of the first real run proposed the settings of c0045, a level-1 failure.)
+    twin = None
+    if result.passed and not any(rel.endswith(".py") for rel in result.files):
+        twin = param_search.settings_twin(state, gates.load_policy(cand_dir), skip=cand_id)
+    if twin:
+        result.issues.append("取值与已经跑过的候选 %s 完全相同，这一组取值不再回放。那一次：%s"
+                             % (twin["id"], (twin.get("reason") or twin.get("status") or "")[:300]))
     print("静态门禁：%s" % ("通过" if result.passed else "未通过"))
     for issue in result.issues:
         print("  问题：" + issue)

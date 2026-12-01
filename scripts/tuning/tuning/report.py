@@ -601,9 +601,14 @@ def write_context(daemon, generation, lab):
     state = daemon.state
     rows = scored(state)
     lines = ["# 第 %d 代上下文（提案组 %s）" % (generation, lab), ""]
-    ladder = state.get("ladder", 0)
-    lines += ["当前停滞阶梯：%d / %d — %s" % (ladder, len(config.LADDER) - 1, config.LADDER[min(ladder, len(config.LADDER) - 1)]),
-              "已放开的第二梯队：%s" % ("、".join(scope_tiers(state)) or "无"), ""]
+    ladder = min(int(state.get("ladder") or 0), len(config.LADDER) - 1)
+    # Every rung opened so far, not only the last one: from rung 6 on a rung is a label with nothing
+    # behind it ("the Rust side, not searched for now"), and as the only line shown it read as the
+    # direction to take (first real run: the rung from the close of generation 21 on).
+    lines += ["当前停滞阶梯：%d / %d。到这里逐级放开的范围如下；写「暂不搜索」的几级只是说明，不是提案方向："
+              % (ladder, len(config.LADDER) - 1)]
+    lines += ["- 第 %d 级：%s" % (index, name) for index, name in enumerate(config.LADDER[:ladder + 1])]
+    lines += ["已放开的第二梯队：%s" % ("、".join(scope_tiers(state)) or "无"), ""]
     lines += ["## 排行榜（相对默认策略 light）", ""]
     if rows:
         lines += [table(["候选", "类型", "轮次", "平均TTFT 改进", "完成时间 改进", "排序分", "状态"],
