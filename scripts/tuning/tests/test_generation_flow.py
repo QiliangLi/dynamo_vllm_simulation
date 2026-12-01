@@ -254,6 +254,8 @@ class GenerationFlow(unittest.TestCase):
         self.assertEqual(state["candidates"][bad]["status"], "rejected")
         self.assertEqual(self.counts_of(bad, "screen"), {1})
         self.assertIn("第 1 级淘汰", state["candidates"][bad]["reason"])
+        # The band and the line (the band times the level-1 factor): the evaluator's text shows the line alone.
+        self.assertIn("408 的平均 TTFT低了 30.0%（噪声带 6.0%，第 1 级的线是它的 2 倍：12.0%）", state["candidates"][bad]["reason"])
         self.assertEqual(state["candidates"][bad]["level"], 1)
         self.assertEqual(len(state["champion_history"]), 1)
         self.assertEqual(len(state["history"]), 1)
@@ -642,6 +644,15 @@ class GenerationFlow(unittest.TestCase):
         state["candidates"]["c0001"].update(idle_since=time.time() - 3 * Search.IDLE_REPEAT_S, idle_reported=0)
         search.watch_idle()
         self.assertEqual(state["alerts"], [])
+
+    def test_level1_wording_names_the_band_and_the_line(self):
+        from tuning.search import level1_wording
+        bands = {"synthetic720": dict(ttft=0.16, makespan=0.008)}
+        self.assertEqual(level1_wording(["synthetic720 的完成时间低了 1.9%（噪声带 1.6%）"], bands),
+                         ["synthetic720 的完成时间低了 1.9%（噪声带 0.8%，第 1 级的线是它的 2 倍：1.6%）"])
+        # Text that is not a level-1 failure, or a workload without a band, is passed on unchanged.
+        self.assertEqual(level1_wording(["别的话", "coldchat540 的平均 TTFT低了 7.1%（噪声带 6.7%）"], bands),
+                         ["别的话", "coldchat540 的平均 TTFT低了 7.1%（噪声带 6.7%）"])
 
     def test_the_offline_gate_reports_settings_an_earlier_candidate_ran_with(self):
         """Generation 21 of the first real run proposed the settings of c0045 and was out at the gate. The
