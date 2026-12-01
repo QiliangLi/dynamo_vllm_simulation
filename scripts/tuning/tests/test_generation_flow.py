@@ -643,6 +643,50 @@ class GenerationFlow(unittest.TestCase):
         search.watch_idle()
         self.assertEqual(state["alerts"], [])
 
+    def test_the_offline_gate_reports_settings_an_earlier_candidate_ran_with(self):
+        """Generation 21 of the first real run proposed the settings of c0045 and was out at the gate. The
+        `python tune.py gate` a proposer runs before delivering says the same, while it can still change."""
+        self.code_lab = None
+        self.drive()
+        first = next(c for c, r in self.d.state["candidates"].items() if r.get("gen") == 1 and r["status"] == "rejected")
+        write_json(self.tmp / "state.json", self.d.state)
+        folder = self.tmp / "candidates" / "c0098"
+        shutil.copytree(self.tmp / "candidates" / first, folder)
+        shutil.rmtree(folder / "overlay", ignore_errors=True)
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        import tune
+
+        def gate():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                return tune.cmd_gate(SimpleNamespace(candidate="c0098", workspace=str(self.tmp))), out.getvalue()
+        code, text = gate()
+        self.assertEqual(code, 1)
+        self.assertRegex(text, r"取值与已经跑过的候选 c000[12] 完全相同，这一组取值不再回放。那一次：\S")
+        # Other settings are not a twin; nor is a candidate with code, which is judged on its code.
+        policy = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
+        policy["admission"]["light_limit_factor"] = 0.25
+        write_json(folder / "policy.json", policy)
+        code, text = gate()
+        self.assertEqual((code, "完全相同" in text), (0, False))
+
+    def test_the_proposers_context_lists_every_rung_opened_so_far(self):
+        """From rung 6 on, a rung is a label with nothing behind it. Shown alone, "the Rust side, not
+        searched for now" read as the direction to take."""
+        self.code_lab = None
+        self.bad_lab = "B"
+        self.d.state["ladder"] = 7
+        self.drive()
+        report.write_context(self.d, 2, "A")
+        context = (self.tmp / "digest" / "gen_2" / "context_A.md").read_text(encoding="utf-8")
+        self.assertIn("当前停滞阶梯：7 / 9", context)
+        for rung in (0, 3, 5, 6, 7):
+            self.assertIn("- 第 %d 级：%s" % (rung, config.LADDER[rung]), context)
+        self.assertNotIn("第 8 级", context)
+        self.assertIn("不是提案方向", context)
+
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
         the workers' load records (p625_720 with plain TFS measured 12264)."""

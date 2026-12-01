@@ -51,6 +51,26 @@ def policy_key(policy):
     return json.dumps(policy or {}, sort_keys=True, ensure_ascii=False)
 
 
+FINISHED = ("rejected", "stuck", "champion", "retired")
+
+
+def settings_twin(state, policy, skip=None):
+    """An earlier, finished candidate whose policy is exactly ``policy``, or None.
+
+    Settings an earlier candidate already ran with answer themselves, so the flow does not replay them.
+    The offline gate (``python tune.py gate``) reports the same, while a proposer can still change course:
+    generation 21 of the first real run proposed the settings of c0045, which had failed at level 1.
+    """
+    key = policy_key(policy)
+    if key == "{}":
+        return None
+    for other in (state.get("candidates") or {}).values():
+        if other.get("id") != skip and other.get("policy") and policy_key(other["policy"]) == key \
+                and other.get("status") in FINISHED:
+            return other
+    return None
+
+
 def _get(policy, dotted):
     node = policy
     for part in dotted.split("."):
