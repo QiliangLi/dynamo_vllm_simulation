@@ -179,6 +179,26 @@ class Search:
             names = workloads
         return bool(names) and all(len((cand["runs"].get(name) or {}).get(tag) or []) >= need for name in names)
 
+    def confirm_rounds_complete(self, cand):
+        """The basic confirm rounds everywhere, and the raised target where more rounds were asked for.
+
+        Extra rounds go only to the workloads that are still uncertain (section 4), so the others stay at
+        the basic count while the target rises. Demanding the target on every workload waited forever:
+        generation 18 of the first real run stood still for four hours on ten rounds for two workloads
+        and five for the other three. A candidate that was raised before this was recorded has no list
+        of raised workloads; it is judged on what it has, and the next top-up names them. Nothing is
+        judged while a confirm replay of the candidate is still in flight.
+        """
+        target = cand.get("confirm_target", config.CONFIRM_RUNS)
+        raised = set(cand.get("confirm_more") or [])
+        for name in config.WORKLOADS:
+            have = len(((cand.get("runs") or {}).get(name) or {}).get("confirm") or [])
+            if have < (target if name in raised else config.CONFIRM_RUNS):
+                return False
+            if (cand.get("queued") or {}).get(queued_key("confirm", name), 0):
+                return False
+        return True
+
     def ensure(self, task_id, role, write_paths, shell, builder, max_attempts=2, **options):
         """'wait' while the task runs, 'ok', or 'failed' after too many attempts."""
         status = self.d.task_state(task_id)
@@ -508,9 +528,9 @@ class Search:
                     flagged = [name for name, row in stress_results(self.state, cand).items() if row["regresses"]]
                     self.enqueue(cand_id, "attack", config.ATTACK_RUNS, workloads=flagged, stress=True)
                 return False
-        target = cand.get("confirm_target", config.CONFIRM_RUNS)
-        if not self.complete(cand_id, "confirm", target):
+        if not self.confirm_rounds_complete(cand):
             return False
+        target = cand.get("confirm_target", config.CONFIRM_RUNS)
         base = baseline_series(self.state)
         reference, incumbent = reference_series(self.state)
         mine = series(cand.get("runs"), "confirm")
@@ -537,6 +557,7 @@ class Search:
             uncertain = evaluator.needs_more_runs(vs_ref, reference, cand["runs"], following)
             if promising and target < config.MAX_CONFIRM_RUNS and uncertain:
                 cand["confirm_target"] = following
+                cand["confirm_more"] = sorted(set(cand.get("confirm_more") or []) | set(uncertain))
                 self.enqueue(cand_id, "confirm", cand["confirm_target"], workloads=uncertain)
                 return True
             reasons = []
@@ -598,7 +619,7 @@ class Search:
         if cand.get("run_failed"):
             reason, cand["run_failed"] = cand["run_failed"], ""
             return self.reject(cand_id, "攻击负载回放失败：%s" % reason[:600])
-        if not self.complete(cand_id, "confirm", cand.get("confirm_target", config.CONFIRM_RUNS)):
+        if not self.confirm_rounds_complete(cand):
             return False
         done, _have = self.attack_complete(cand)
         attack = (cand.get("review") or {}).get("attack")
