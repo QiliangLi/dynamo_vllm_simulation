@@ -509,9 +509,12 @@ class Daemon:
                 path.unlink()
                 continue
             source = self.ws / "candidates" / request["cand"]
+            # The scope that is open, not the core alone: the runner refuses overlay files above the tier it
+            # is given, and the first proposal to touch the second tier (c0109, 2026-12-01) lost both of
+            # its smoke attempts, and with them the candidate, to "outside the open scope".
             run_id = self.new_run(request["workload"], "candidate", "smoke", cand=request["cand"], gen=self.state["gen"]["n"],
                                   overlay=source / "overlay" if (source / "overlay").exists() else None,
-                                  policy=request.get("policy"))
+                                  policy=request.get("policy"), max_tier=open_tier(self.state))
             write_json(path.with_name(path.stem + ".started.json"), dict(run=run_id))
             path.unlink()
             # An agent is waiting on this one: in the search phase it goes ahead of the queue.
@@ -522,6 +525,35 @@ class Daemon:
                 queue.insert(0, run_id)
         self.take_manual_candidates()
         self.take_manual_amendments()
+        self.take_reference_pin()
+
+    def take_reference_pin(self):
+        """``requests/reference_arm.json``: ``{"arm": "spread5", "note": "..."}`` names the factory arm a
+        candidate is measured against while there is no champion (``Search.reference_arm``). The flow
+        pins the leading arm the first time it needs one; this is a person's say over that pin. In the
+        first real run the leading arm changed twice in an afternoon while its rounds came in.
+        """
+        path = self.ws / "requests" / "reference_arm.json"
+        if not path.exists():
+            return
+        try:
+            request = read_json(path)
+            arm = request["arm"]
+            if arm not in config.FACTORY_ARMS or arm not in (self.state.get("factory") or {}):
+                raise KeyError(arm)
+        except (ValueError, KeyError, TypeError) as error:
+            self.alert("requests/reference_arm.json 没有受理（%r）。要写成 {\"arm\": \"出厂档名\", \"note\": \"...\"}，档名见 digest/factory.md"
+                       % (error,), level="error")
+            path.unlink()
+            return
+        if self.state.get("reference_arm") != arm:
+            self.state["reference_runs"] = {}           # rounds of the old arm still in flight are not the new arm's
+        self.state["reference_arm"] = arm
+        note = "参照钉在出厂档 %s%s" % (arm, "：" + request["note"] if request.get("note") else "")
+        self.state.setdefault("operator_notes", []).append(dict(at=iso(now()), text=note))
+        self.log("reference_pinned", arm=arm, by="request")
+        self.alert(note, level="warn")
+        path.unlink()
 
     def take_manual_amendments(self):
         """A stall review a person drops into ``requests/amendment_*.json``.

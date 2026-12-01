@@ -759,11 +759,17 @@ class GenerationFlow(unittest.TestCase):
             self.feed(reference=False)
             if min(self.runs_of(good, "confirm").values()) >= config.CONFIRM_RUNS and len(state["candidates"][good]["attack_specs"]) == len(config.STRESS_SPECS):
                 break
+        search.step()                                    # the step that finds the candidate complete
+        self.feed(reference=False)
         self.assertEqual(state["candidates"][good]["status"], "confirm")
         self.assertNotIn("decision", state["candidates"][good])
         self.assertNotIn("idle_since", state["candidates"][good])
-        # Rounds of the reference arrive when the machine has nothing else to do; then the candidate is judged.
+        # The candidate waits for the reference, and what is missing is asked for at once; the rounds
+        # arrive, and the candidate is judged.
         self.assertEqual(max(self.reference_rounds("snapshot-tfs").values()), 3)
+        waiting = [r for r in state["queue"] if read_json(self.tmp / "runs" / r / "spec.json").get("tag") == "factory"]
+        self.assertEqual(len(waiting), 5 * (config.MAX_CONFIRM_RUNS - 3))
+        self.assertEqual(state["reference_arm"], "snapshot-tfs")        # pinned: the arm stage 0 ranked first
         for _ in range(600):
             search.step()
             self.feed()
@@ -777,6 +783,46 @@ class GenerationFlow(unittest.TestCase):
 
     def reference_rounds(self, arm):
         return {w: len(row["ttft"]) for w, row in self.d.state["factory"][arm].items()}
+
+    def test_the_reference_arm_is_pinned_and_a_person_may_name_it(self):
+        """Stage 0 tells the arms apart with three rounds each; the top three lay within one point. In the
+        first real run one more round of the leader moved its score under the others', and the reference
+        followed whichever arm led (2026-12-01, 16:10 and 17:22)."""
+        self.code_lab = None
+        self.drive()
+        state = self.d.state
+        self.assertEqual(state["reference_arm"], "snapshot-tfs")
+        state["champion"] = None                         # back to the time before there was one
+        # More rounds of another arm make it the better one; the pinned reference does not move.
+        other = state["factory"]["bandwidth"]
+        for row in other.values():
+            row["ttft"] = row["ttft"] * 15
+            row["makespan"] = [value * 0.9 for value in row["makespan"]] * 5
+        search = Search(self.d)
+        self.assertEqual(search.reference_arm()[0], "snapshot-tfs")
+        # A person names the arm through a request; an unknown name is refused and said.
+        write_json(self.tmp / "requests" / "reference_arm.json", dict(arm="bandwidth", note="第 0 代的排名不可靠"))
+        self.d.take_requests()
+        self.assertEqual(search.reference_arm()[0], "bandwidth")
+        self.assertIn("参照钉在出厂档 bandwidth：第 0 代的排名不可靠", [n["text"] for n in state["operator_notes"]])
+        write_json(self.tmp / "requests" / "reference_arm.json", dict(arm="no-such-arm"))
+        self.d.take_requests()
+        self.assertEqual(state["reference_arm"], "bandwidth")
+        self.assertTrue(any("没有受理" in a["text"] for a in state["alerts"]))
+        self.assertFalse((self.tmp / "requests" / "reference_arm.json").exists())
+
+    def test_a_smoke_a_proposer_asks_for_runs_with_the_scope_that_is_open(self):
+        """The runner refuses overlay files above the tier it is given. The first proposal to touch the
+        second tier (c0109, 2026-12-01) asked for its smoke, got tier 0, lost both attempts and the
+        candidate."""
+        self.d.state["ladder"] = 7
+        folder = self.tmp / "candidates" / "c0042"
+        (folder / "overlay" / "sim" / "stack").mkdir(parents=True)
+        (folder / "overlay" / "sim" / "stack" / "layerwise.py").write_text("DEPTH = 2\n", encoding="utf-8")
+        write_json(self.tmp / "requests" / "smoke_c0042_1.json", dict(cand="c0042", workload="408", policy={}))
+        self.d.take_requests()
+        spec = read_json(self.tmp / "runs" / self.d.state["queue"][0] / "spec.json")
+        self.assertEqual((spec["tag"], spec["remote"]["max_tier"], spec["remote"]["overlay"] is not None), ("smoke", 2, True))
 
     def test_a_candidate_near_the_ledger_event_cap_is_rejected_at_smoke(self):
         """A run with both switches off keeps only 10000 ledger events; past that the checker cannot join
