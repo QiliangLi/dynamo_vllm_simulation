@@ -1,0 +1,205 @@
+{
+ "generation": 24,
+ "at": 1796108943.1337645,
+ "champion": null,
+ "ladder": 8,
+ "parallel": 1,
+ "runs": {
+  "total": 1492,
+  "ok": 1478,
+  "failed": 13
+ },
+ "tokens": {
+  "glm": {
+   "input": 5244980,
+   "output": 530370,
+   "reasoning": 1295926,
+   "calls": 49
+  },
+  "by_model": {
+   "kimi/zhipu/glm-5.4#high": {
+    "calls": 49,
+    "input": 5244980,
+    "output": 530370,
+    "reasoning": 1295926
+   }
+  },
+  "by_role": {
+   "proposer": {
+    "input": 5127613,
+    "output": 521493,
+    "calls": 48
+   },
+   "meta": {
+    "input": 117367,
+    "output": 8877,
+    "calls": 1
+   }
+  }
+ },
+ "history": [
+  {
+   "gen": 24,
+   "at": 1796108942.8874056,
+   "runs": 1492,
+   "promoted": null,
+   "best_score": 0.11090891780950668,
+   "stall": 5
+  }
+ ],
+ "meta": {
+  "allocation": null,
+  "hypotheses": [
+   {
+    "family": "判重线下移：quantile < 0.75 或 heavy_needs_quantile=False（扩大重读集合）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0021 与 c0035（0.6，重复）、c0028（0.5）、c0011/c0016/c0026（False）：720 TTFT -29% 到 -80%，第 1 级。synthetic 远端读均值 22.94 GB/s，全部入账本后串行排队压过拉伸收益。"
+   },
+   {
+    "family": "判重线上移：quantile > 0.75（缩小重读集合）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0024（0.8）第 2 级 -1.2/+0.7；c0027（0.9）720 -23.5、770 -21.7；c0031（0.95）720 -22.3；c0003（0.95，对 light）第 3 级下界 -20.37%。0.75 是局部最优。"
+   },
+   {
+    "family": "fair_share_factor",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.5 → 408 TTFT -17.3（c0008）；4.0 → 第 2 级 -2.0/-0.2（c0020）、对 light coldchat -14.2（c0004）。中间值未测，机制与 quantile 重叠，预期 < 噪声。"
+   },
+   {
+    "family": "permit_budget_factor",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.5 → 408 -31/-64（c0032）；1.2 → 第 3 级下界 -5.33%、coldchat 相对 light -7.3%（c0023）；1.2 捆绑 fair_share 1.2 与 headroom 1.2 → 第 2 级（c0029）。"
+   },
+   {
+    "family": "max_heavy_permits",
+    "status": "refuted",
+    "priority": "low",
+    "note": "=1 → 408 完成时间 -61.7（c0044）。≥2 未测，预期空操作（408 两条 A 20.4 ≤ 25 本就放行；synthetic 两条重读放不进 25），假设。"
+   },
+   {
+    "family": "light_limit_factor",
+    "status": "tested",
+    "priority": "low",
+    "note": "0.0 第 2 级（c0014）；0.25 第 3 级下界 -3.18（c0009，唯一到第 3 级的纯调参：540/770 完成时间约 +1.9/+0.5，408/720 TTFT 约 -1.5/-1.2，coldchat 完成时间约 -2.1，相对 light 口径估算）；2.0 第 2 级（c0017）。0.5 未测，预期 < 噪声。"
+   },
+   {
+    "family": "light_pick 与被拒后轻读回填",
+    "status": "tested",
+    "priority": "low",
+    "note": "c0034（回填最短，代码）：+5.9/-2.5，coldchat TTFT +12.9 但完成 -1.8；c0039（largest_fit 补位，代码）：720/770 TTFT -26.3/-16.7。卡片 c0034：快照路径不读 light_pick，纯调参该键是空操作（待验证）。earliest 未测。"
+   },
+   {
+    "family": "headroom_factor",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.5 → 770 TTFT -19.5（c0040）；1.2 → +0.3/-0.1（c0041）。两侧都试过。"
+   },
+   {
+    "family": "headroom_reserve_fraction",
+    "status": "refuted",
+    "priority": "low",
+    "note": "0.2 → 770 TTFT -13.7（c0013）、720 完成时间 -3.9（c0010，捆绑 all_over_pick=smallest）。≤0.1 未测，预期只是更小的负效应。"
+   },
+   {
+    "family": "all_over_pick",
+    "status": "refuted",
+    "priority": "low",
+    "note": "smallest → 720 完成时间 -1.9（c0012）、-3.9（c0010）。native 未测，预期接近 first_heavy。"
+   },
+   {
+    "family": "snapshot_order=pressure（base 整体按需求排序）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0042 一轮 7 格超线（770 TTFT -44.1、720 TTFT -27.6、coldchat TTFT -31.6、540 完成时间 -20.5）；c0015 同向。零读取先出队，synthetic 零读取计算长（卡片推算 0.33 s）；408/540 重读被推到队尾。"
+   },
+   {
+    "family": "快照门控的 pressure 排序",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0043：第 0 级（540 事件 11768 条）；冒烟 408 完成时间 -7.4%、空转 8.1 s。快照异步不刷新，门控在单条轻读时间尺度上失真（卡片）。"
+   },
+   {
+    "family": "launch.heavy_spread 取值",
+    "status": "refuted",
+    "priority": "low",
+    "note": "枚举只有 off/5/10/100（params.md）。off -1.7/-0.7（c0033）；10 → 720 TTFT -17.0（c0036）；100 → 540 TTFT -10.7（c0037）。取值穷尽；规则本身在 Rust，搜不了。"
+   },
+   {
+    "family": "routing_accounting.waiting_factor",
+    "status": "tested",
+    "priority": "medium",
+    "note": "只试过 1.0 → 540 TTFT -20.3（c0025），但 540 相对 light 从 +46.7 掉到 +35.8 说明这项杠杆大。0.2、0.3、0 未测。先冒烟 540。"
+   },
+   {
+    "family": "retry_interval_wall_s",
+    "status": "open",
+    "priority": "medium",
+    "note": "从未单独测（范围 0.001 到 0.05，出厂 0.002；c0002 用 0.02 但捆绑其他键且参照是 light）。调大 → 少 RPC、少账本事件（540 事件上限）；调小 → 许可释放后少空转。效应大小未知，冒烟记录 540 事件数。"
+   },
+   {
+    "family": "重读换序（重读位置不变，按字节最短优先，无推迟上限）",
+    "status": "tested",
+    "priority": "low",
+    "note": "c0019（5 轮）：720 +13、770 +9、540 +5，408 -2、coldchat 完成 -2 → 第 3 级下界 -1.45。c0030（平局改先到先出）：720 完成 -1.6，一轮淘汰。无老化上限的版本已两次失败；408 的平局规则有影响（c0019 卡片）。"
+   },
+   {
+    "family": "重读换序 + 等待上限（wait_time × order）",
+    "status": "open",
+    "priority": "high",
+    "note": "机制地图 0 格。c0019 的 720/770 TTFT +13/+9 是迄今最大的 5 轮确认收益，代价只在 408 与 coldchat 完成时间。加等待上限并保留 base 的平局规则（最近被跳过的在前）是未试路径。"
+   },
+   {
+    "family": "轻读换序（首条重读前 SJF、回填最短轻读）",
+    "status": "refuted",
+    "priority": "low",
+    "note": "c0022 下界 -2.61；c0038 -3.3/-0.6，coldchat -9.4；c0034 +5.9/-2.5。都是 TTFT 升、长作业所在负载的完成时间降。"
+   },
+   {
+    "family": "许可释放时机（bytes 或 measured_rate × release · finish）",
+    "status": "open",
+    "priority": "high",
+    "note": "机制地图 0 格。卡片 c0003：许可持有到首 token（release_on first_token），即整段预填充。若 sim 有读取完成事件，提前释放让下一条重读的读取与当前条的计算重叠，目标是 720/770 完成时间（被钉住的格）。前提待验证：有没有读取完成事件。"
+   },
+   {
+    "family": "路由计入全部等待条数（count 或 queue_length × route）",
+    "status": "open",
+    "priority": "medium",
+    "note": "机制地图 0 格；route 只试过 waiting_heavies。c0025 显示路由项杠杆大，但 α=1.0 伤 540。"
+   },
+   {
+    "family": "按实测拉伸反馈（observed_stretch 或 measured_rate × admit/hold · closed_loop）",
+    "status": "open",
+    "priority": "medium",
+    "note": "机制地图 0 格。账本现在按名义需求整条计入（卡片 c0007）。风险：更多被拒 → 540 事件数。"
+   },
+   {
+    "family": "第 2 级对小效应是抛硬币",
+    "status": "tested",
+    "priority": "high",
+    "note": "8 个 |效应| ≤ 3.5% 的候选 0/8 过第 2 级。估算标准误：平均 TTFT 约 6%、完成时间约 3%。流程规则：预测 < +5% TTFT 且 < +3% 完成时间的不提交。"
+   },
+   {
+    "family": "过第 3 级需要的量级",
+    "status": "tested",
+    "priority": "high",
+    "note": "由 c0019、c0022、c0023 反推：排序分下界半宽约 2.3 到 3 个百分点，点估计要 ≥ 约 3%，且 20 个格零回退。最差负载通常是 408 或 coldchat540。"
+   },
+   {
+    "family": "第 0 级自伤（事件上限、signature 格式）",
+    "status": "tested",
+    "priority": "high",
+    "note": "5/43：c0005、c0006、c0007、c0018（540 事件 9389）、c0043（11768）。参照档在 540 上的事件数待验证。"
+   },
+   {
+    "family": "参照均值自身晃动（coldchat 与 408 的完成时间）",
+    "status": "open",
+    "priority": "low",
+    "note": "5 轮候选 coldchat 完成时间 +4.4 到 +7.3，参照 +7.7；408 完成时间候选 +3.2 到 +4.0，参照 +2.5。在噪声带内，只是解释「方向不全对」时的提醒。"
+   }
+  ]
+ }
+}
