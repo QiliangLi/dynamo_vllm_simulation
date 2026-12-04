@@ -1,0 +1,500 @@
+--- a/scripts/replay_http.py
++++ b/scripts/replay_http.py
+@@ -18,6 +18,7 @@
+ import argparse
+ import asyncio
+ import json
++import os
+ import sys
+ import time
+ import uuid
+@@ -116,9 +117,10 @@
+     jobs = []
+     records: dict[str, dict] = {}
+     skipped = 0
+-    # The trace sets the offered load. Pool queuing would shift open-loop arrivals.
+-    limits = httpx.Limits(max_connections=None, max_keepalive_connections=20)
+-    async with httpx.AsyncClient(timeout=clock.to_wall(120), trust_env=False, limits=limits) as client:
++    max_connections = int(os.environ.get("SIM_REPLAY_MAX_CONNECTIONS", "100"))
++    limits = httpx.Limits(max_connections=max_connections, max_keepalive_connections=20)
++    timeout_s = float(os.environ.get("SIM_REPLAY_HTTP_TIMEOUT_S", "120"))
++    async with httpx.AsyncClient(timeout=clock.to_wall(timeout_s), trust_env=False, limits=limits) as client:
+         for row in rows:
+             ids = row.get("prompt_token_ids")
+             text = row.get("prompt_text")
+@@ -154,6 +156,8 @@
+             record["actual_arrival_s"] = clock.to_model(record["sent_perf_s"]-t0)
+     report = {
+         "trace": str(trace_path),
++        "http_max_connections": max_connections,
++        "http_timeout_s": timeout_s,
+         "url": url,
+         "model": model,
+         "n_total": len(rows),
+--- a/scripts/run_tfs_stack.py
++++ b/scripts/run_tfs_stack.py
+@@ -77,8 +77,8 @@
+ 
+ 
+ def check_minimax_steps(paths):
+-    from minimax_prefill import PrefillTimeModel
+-    model = PrefillTimeModel()
++    from sim.timing_models.minimax_compute import BATCH_SOURCE, BATCH_SHA256
++    from sim.timing_models.minimax_prefill_batch import estimate_batch_ms
+     rows = []
+     for path in paths:
+         for line in path.read_text().splitlines():
+@@ -87,17 +87,22 @@
+                 continue
+             timing = step["timing"]
+             assert timing["mode"] == "prefill_fit" and step["decode"] == 0
+-            (h, u), = timing["shapes"]
+-            assert u == step["prefill"] == sum(step["num_scheduled_tokens"].values())
+-            fit = model.estimate(h, u)
+-            assert timing["model_sha256"] == model.model_sha256
+-            assert timing["compute_time_source"] == fit.source
+-            error = abs(fit.compute_s - timing["duration_s"])
++            shapes = timing["shapes"]
++            assert [u for _, u in shapes] == list(step["num_scheduled_tokens"].values())
++            assert sum(u for _, u in shapes) == step["prefill"]
++            assert timing["model_sha256"] == BATCH_SHA256
++            assert timing["compute_time_source"] == BATCH_SOURCE
++            error = abs(estimate_batch_ms(shapes) / 1000 - timing["duration_s"])
+             assert error <= 1e-12
+-            rows.append(dict(bs=1, h=h, u=u, program_s=timing["duration_s"], error_s=error))
++            row = dict(bs=len(shapes), program_s=timing["duration_s"], error_s=error)
++            if len(shapes) == 1:
++                row["h"], row["u"] = shapes[0]
++            else:
++                row["shapes"] = shapes
++            rows.append(row)
+     assert rows, "no executed prefill_fit steps"
+     return dict(rows=rows, max_abs_error_s=max(row["error_s"] for row in rows),
+-                model_sha256=model.model_sha256)
++                model_sha256=BATCH_SHA256)
+ 
+ 
+ def verify(folder,status,report,storage):
+@@ -289,6 +294,11 @@
+             cfg['routing_accounting']['enabled'] = False
+     cfg.setdefault("router_mode", "round-robin")
+     frontend_args = frontend_command(cfg, workers)
++    # Compare the two schedulers on every request in the open-loop trace.
++    if server_dynamo:
++        frontend_args.extend(['--active-decode-blocks-threshold', 'None',
++                              '--active-prefill-tokens-threshold', 'None',
++                              '--active-prefill-tokens-threshold-frac', 'None'])
+     cfg.setdefault("admission",{}).update(mode=mode,release_on=release)
+     from sim.request_profile import normalize_config
+     cfg = normalize_config(cfg)
+@@ -512,9 +522,11 @@
+         launch("frontend",frontend_args,frontend_env)
+         wait_for(lambda:frontend_ready(workers))
+         if server_dynamo:
+-            # Seed publishers emit a snapshot every 250 ms after binding.
+-            # Exclude subscription warm-up from measured replay.
+-            time.sleep(0.75)
++            # The benchmark's disk indexes are static. Publish several snapshots
++            # during initialization, then drain the indexer before client timing.
++            time.sleep(5.0)
++            (folder / 'tier_fixture.freeze').touch()
++            time.sleep(4.0)
+         if cfg['routing_accounting']['enabled']:
+             wait_for(lambda:(folder/'routing.score.identity.json').exists(),10)
+             identity = json.loads((folder/'routing.score.identity.json').read_text())
+--- a/scripts/stack_vllm_worker.py
++++ b/scripts/stack_vllm_worker.py
+@@ -142,6 +142,16 @@
+ 
+ if os.environ.get("SIM_STACK_CONFIG"):
+     from sim.stack.executor import load_stack_config
++    stack_config = load_stack_config()
++    prefill_batching = stack_config.get("prefill_read_compute_batching", False)
++    if prefill_batching:
++        from vllm.v1.core.sched.scheduler import Scheduler
++        from sim.stack.prefill_batching import install as install_prefill_batching
++        install_prefill_batching(Scheduler, stack_config)
++    else:
++        from vllm.v1.core.sched.scheduler import Scheduler
++        from sim.stack.slot_audit import install_fcfs
++        install_fcfs(Scheduler)
+     if load_stack_config().get("admission", {}).get("placement") == "scheduler":
+         from sim.stack.scheduler_admission import install_scheduler_adapter
+         if load_stack_config().get("server_dynamo"):
+@@ -153,7 +163,7 @@
+         if load_stack_config()["scheduler"] == "ascend_default":
+             from patched.ascend_balance_schedule import BalanceScheduler
+             scheduler_class = BalanceScheduler
+-        install_scheduler_adapter(scheduler_class)
++        install_scheduler_adapter(scheduler_class, prefill_batching=prefill_batching)
+ 
+     from sim.stack.edf_priority import enabled as edf_priority_enabled
+     if edf_priority_enabled(load_stack_config()):
+--- a/sim/request_profile.py
++++ b/sim/request_profile.py
+@@ -142,9 +142,9 @@
+     validate_compute(c["compute"])
+     if fit and not (native or (c.get("server_dynamo") and a["mode"] == "immediate")):
+         raise ValueError("MiniMax fit requires the native ingress or direct server baseline process stack")
+-    if fit and (c["max_num_seqs"] != 1 or c["max_model_len"] > 98000
++    if fit and (c["max_model_len"] > 98000
+                 or max(p["profile_token_budget"], c["max_num_batched_tokens"]) > 50000):
+-        raise ValueError("MiniMax fit requires batch=1, context <= 98000 and chunk <= 50000")
++        raise ValueError("MiniMax fit requires context <= 98000 and chunk <= 50000")
+     from sim.stack.layerwise import layer_spec
+     layer_spec(c)
+     if c["compute"].get("mode") == "glm5_d950pr" and c["max_num_seqs"] > 8:
+--- a/sim/stack/connector_rpc.py
++++ b/sim/stack/connector_rpc.py
+@@ -49,7 +49,7 @@
+         self._pending_blocks: dict[str, list] = {}
+         self._pending_demands: dict[str, float] = {}
+ 
+-    def get_num_new_matched_tokens(self, request, num_computed_tokens):
++    def _matched_blocks(self, request, num_computed_tokens):
+         if self.cfg.get("server_dynamo"):
+             params = request.kv_transfer_params or {}
+             if params.get("enable_phase2_dump") is not False:
+@@ -58,8 +58,7 @@
+         end = min(len(request.block_hashes), (request.num_prompt_tokens - 1) // size)
+         candidates = list(request.block_hashes[num_computed_tokens // size : end])
+         if not candidates:
+-            self._pending_blocks[request.request_id] = []
+-            return 0, False
++            return []
+         if self.cfg.get("cache_model") == "first_seen":
+             present = self.client.present_for_request(request.request_id,num_computed_tokens//size,candidates)
+         else:
+@@ -69,8 +68,15 @@
+             if not hit:
+                 break
+             blocks.append(block)
++        return blocks
++
++    def estimate_remote_tokens(self, request):
++        return len(self._matched_blocks(request, 0)) * self._vllm_config.cache_config.block_size
++
++    def get_num_new_matched_tokens(self, request, num_computed_tokens):
++        blocks = self._matched_blocks(request, num_computed_tokens)
+         self._pending_blocks[request.request_id] = blocks
+-        n = len(blocks) * size
++        n = len(blocks) * self._vllm_config.cache_config.block_size
+         if n and self.cfg.get("server_dynamo"):
+             self._pending_demands[request.request_id] = len(blocks) * self.cfg["storage"]["path_Bps"]
+         elif n and self.cfg["compute"].get("mode") in ("glm5_d950pr", "prefill_fit"):
+--- a/sim/stack/executor.py
++++ b/sim/stack/executor.py
+@@ -29,7 +29,7 @@
+ import json
+ import os
+ import time
+-from concurrent.futures import Future
++from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ from sim.compute_time import estimate_step, validate_compute
+ from sim.stack.clock import TimeScale
+@@ -68,7 +68,13 @@
+     def supports_async_scheduling(cls) -> bool:
+         return bool(load_stack_config().get("server_dynamo"))
+ 
++    @property
++    def max_concurrent_batches(self):
++        return 2
++
+     def _init_executor(self) -> None:
++        self._device = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sim-device")
++        self._model_future = None
+         global CURRENT
+         self.cfg = load_stack_config()
+         self.clock = TimeScale.from_config(self.cfg)
+@@ -158,7 +164,10 @@
+     def execute_model(
+         self, scheduler_output: SchedulerOutput, *args, non_block: bool = False, **kwargs
+     ):
+-        out = scheduler_output
++        self._model_future = self._device.submit(self._run_batch, scheduler_output)
++        return self._model_future if non_block else self._model_future.result()
++
++    def _run_batch(self, out):
+         layer_runner = getattr(self,"_layer_runner",None)
+         if layer_runner is not None:
+             layer_runner.install(out.kv_connector_metadata)
+@@ -288,14 +297,10 @@
+                 + "\n"
+             )
+ 
+-        future: Future = Future()
+-        future.set_result(model_output)
+-        return future
+-
+-    def sample_tokens(self, grammar_output=None):
+-        # 仅当 execute_model 返回 None 时 EngineCore 才会调用；本执行器恒返回
+-        # 非 None，此方法不应被触达。
+-        raise RuntimeError("SimExecutor.sample_tokens must not be called")
++        return model_output
++
++    def sample_tokens(self, grammar_output=None, *, non_block=False):
++        return self._model_future if non_block else self._model_future.result()
+ 
+     # ------------------------------------------------------------------
+     # 其余 Executor 协议（抽象方法 + 默认覆盖）
+@@ -311,6 +316,7 @@
+         return None
+ 
+     def shutdown(self) -> None:
++        self._device.shutdown(wait=True)
+         runner = getattr(self, "_layer_runner", None)
+         if runner is not None and hasattr(runner, "close"):
+             if self._step_log_path and hasattr(runner, "hash_stats"):
+--- a/sim/stack/layerwise.py
++++ b/sim/stack/layerwise.py
+@@ -1,4 +1,5 @@
+ """Layerwise contracts and execution; native SchedulerOutput remains authoritative."""
++from collections import deque
+ import math
+ import time
+ from sim.stack.storage_progress import completion_mode
+@@ -90,6 +91,7 @@
+         self.resident = set()
+         self.submitted = set()
+         self.ready = set()
++        self.completed_estimates = deque(maxlen=1)
+         self.completion_mode = completion_mode(config)
+ 
+     def install(self, metadata):
+@@ -133,8 +135,10 @@
+             if self.completion_mode == "notify":
+                 results = {rid:self.storage.layer_result(rid, layer) for rid in waiting}
+                 result = dict(ready=list(results), completed_s={rid:r["completed_s"] for rid,r in results.items()})
++                estimate = next((r["next_Bps"] for r in results.values() if "next_Bps" in r), None)
+             else:
+                 result = self.storage.layer_status(self.worker,waiting,layer)
++                estimate = result.get("next_Bps")
+             for rid in result["ready"]:
+                 self.ready.add((rid,layer))
+                 self.emit("layer_read_observed",layer=layer,rid=rid,
+@@ -144,6 +148,9 @@
+                     if self.observer:
+                         self.observer.completed(rid)
+             waiting = [rid for rid in waiting if (rid,layer) not in self.ready]
++            if estimate is not None:
++                self.completed_estimates.append(estimate)
++                self.emit("prefill_bandwidth_completion", layer=layer, next_Bps=estimate)
+             if waiting:
+                 time.sleep(.0005)  # Actual implementation polling, not modeled IO latency.
+ 
+--- a/sim/stack/scheduler_admission.py
++++ b/sim/stack/scheduler_admission.py
+@@ -198,7 +198,7 @@
+             # actual hit count still drives KV allocation and execution.
+ 
+ 
+-def patch_schedule(original):
++def patch_schedule(original, prefill_batching=False):
+     source = inspect.getsource(original)
+     if hashlib.sha256(source.encode()).hexdigest() != SCHEDULE_SHA256:
+         raise RuntimeError("unrecognized Scheduler.schedule source; do not apply admission patch")
+@@ -263,6 +263,9 @@
+     loop.body.insert(end+1, ast.parse('''
+ self._read_gate.after_allocation(request, num_external_computed_tokens, num_scheduled_tokens)
+ ''').body[0])
++    if prefill_batching:
++        from sim.stack.prefill_batching import patch_waiting_batch
++        patch_waiting_batch(tree)
+     ast.fix_missing_locations(tree)
+     from sim.stack.scheduler_compat import compile_method
+     result = compile_method(tree, original)
+@@ -270,7 +273,7 @@
+     return result
+ 
+ 
+-def install_scheduler_adapter(scheduler_class=None):
++def install_scheduler_adapter(scheduler_class=None, *, prefill_batching=False):
+     from vllm.v1.core.sched.scheduler import Scheduler
+     from sim.stack.executor import load_stack_config
+     from sim.stack.feedback import feedback_client
+@@ -280,7 +283,7 @@
+         return
+     original_init = Scheduler.__init__
+     original_add = Scheduler.add_request
+-    plan = prepare_schedule_patch(Scheduler, patch_schedule)
++    plan = prepare_schedule_patch(Scheduler, functools.partial(patch_schedule, prefill_batching=prefill_batching))
+ 
+     @functools.wraps(original_init)
+     def initialize(self, *args, **kwargs):
+--- a/sim/stack/storage_client.py
++++ b/sim/stack/storage_client.py
+@@ -91,6 +91,10 @@
+     def layer_status(self, worker, rids, layer):
+         return self._call(dict(op="layer_status",worker=worker,rids=rids,layer=layer))
+ 
++    def report_prefill_bandwidth(self, worker, rids, demand_Bps, cached_Bps):
++        return self._call(dict(op="prefill_bandwidth_report", worker=worker, rids=list(rids),
++                               demand_Bps=demand_Bps, cached_Bps=cached_Bps))["next_Bps"]
++
+     def prepare_layers(self, worker, rids, layer):
+         if self._notifications is None:
+             from sim.stack.storage_notifications import LayerNotifications
+--- a/sim/stack/storage_progress.py
++++ b/sim/stack/storage_progress.py
+@@ -50,7 +50,7 @@
+         if self.subscribers.get(worker, (None,))[0] == token:
+             del self.subscribers[worker]
+ 
+-    def publish(self, key, completed_s, error=None):
++    def publish(self, key, completed_s, error=None, *, next_Bps=None):
+         worker, rid, layer = key
+         if worker not in self.subscribers:
+             raise RuntimeError("completion receiver disconnected")
+@@ -58,6 +58,8 @@
+                      published_mono=time.monotonic())
+         if error is not None:
+             event["error"] = error
++        if next_Bps is not None:
++            event["next_Bps"] = next_Bps
+         try:
+             self.subscribers[worker][1].put_nowait(event)
+         except queue.Full as exc:
+--- a/sim/stack/storage_service.py
++++ b/sim/stack/storage_service.py
+@@ -23,6 +23,7 @@
+ import argparse
+ from copy import deepcopy
+ import json
++import math
+ import os
+ import socket
+ import sys
+@@ -94,6 +95,8 @@
+         # 每 worker 的已完成未领取读集合
+         self._finished: dict[int, list[str]] = {}
+         self._lock = threading.Lock()
++        self.prefill_bandwidth_reports = {}
++        self.prefill_bandwidth_history = []
+         from sim.stack.storage_gc import StorageGcWindow
+         self.gc_window = StorageGcWindow(storage_config)
+         self.peak_pending_requests = 0
+@@ -147,7 +150,9 @@
+                 self.last_completion_s = self.store.now
+                 self.layer_state.complete(key)
+                 if self.progress is not None:
+-                    self.progress.publish(key, self.store.now)
++                    worker, _, layer = key
++                    estimate = self.completed_prefill_bandwidth(worker, layer)
++                    self.progress.publish(key, self.store.now, next_Bps=estimate)
+                 continue
+             worker, rid = key
+             self.last_completion_s = self.store.now
+@@ -250,6 +255,39 @@
+         rids = self._finished.pop(worker, [])
+         return {"ok": True, "rids": rids}
+ 
++    def op_prefill_bandwidth_report(self, worker, rids, demand_Bps, cached_Bps):
++        layers = self.layer_state
++        active = [layers.loads[rid] for rid in rids]
++        if (any(load["worker"] != worker for load in active)
++                or not math.isfinite(demand_Bps) or demand_Bps < 0):
++            raise ValueError("invalid prefill bandwidth report")
++        self._refresh_query()
++        self.prefill_bandwidth_reports[worker] = (active, demand_Bps)
++        next_Bps, other_active_Bps = self.available_prefill_bandwidth(worker)
++        if self.record_reads:
++            self.prefill_bandwidth_history.append(dict(worker=worker, rids=rids, demand_Bps=demand_Bps,
++                cached_Bps=cached_Bps, other_active_Bps=other_active_Bps, next_Bps=next_Bps))
++        return dict(ok=True, next_Bps=next_Bps)
++
++    @staticmethod
++    def reads_incomplete(loads):
++        return any(not load.get("canceled") and load["completed_bytes"] < load["total_bytes"]
++                   for load in loads)
++
++    def available_prefill_bandwidth(self, worker):
++        other_demands = [demand for peer, (loads, demand) in self.prefill_bandwidth_reports.items()
++                         if peer != worker and self.reads_incomplete(loads)]
++        capacity = self.store.link_Bps
++        other_active_Bps = sum(other_demands)
++        return max(capacity - other_active_Bps, capacity / (len(other_demands) + 1)), other_active_Bps
++
++    def completed_prefill_bandwidth(self, worker, layer):
++        report = self.prefill_bandwidth_reports.get(worker)
++        if (report is not None and layer == self.layer_state.spec["layers"] - 1
++                and report[0] and not self.reads_incomplete(report[0])):
++            return self.available_prefill_bandwidth(worker)[0]
++        return None
++
+     def op_stats(self) -> dict:
+         self._refresh_query()
+         snap = self.store.snapshot()
+@@ -268,6 +306,8 @@
+             snap.update(cache_model="first_seen",hit_bindings=self.hit_bindings,hit_queries=self.hit_queries)
+         if self.record_reads:
+             snap["read_history"] = self.read_history
++            if self.prefill_bandwidth_history:
++                snap["prefill_bandwidth_history"] = self.prefill_bandwidth_history
+         if self.layer_state is not None:
+             snap.update(self.layer_state.snapshot())
+         if self.progress is not None:
+@@ -339,6 +379,13 @@
+                 self.progress.wake()
+             elif op == "layer_status" and self.layer_state is not None:
+                 resp = self.layer_state.status(req["worker"],req["rids"],req["layer"])
++                if len(resp["ready"]) == len(req["rids"]):
++                    estimate = self.completed_prefill_bandwidth(req["worker"], req["layer"])
++                    if estimate is not None:
++                        resp["next_Bps"] = estimate
++            elif op == "prefill_bandwidth_report":
++                resp = self.op_prefill_bandwidth_report(
++                    req["worker"], req["rids"], req["demand_Bps"], req["cached_Bps"])
+             elif op == "stats":
+                 # Model/history lists are mutable. Freeze the snapshot
+                 # in the model context before JSON encoding on this connection.
+--- a/sim/timing_models/minimax_compute.py
++++ b/sim/timing_models/minimax_compute.py
+@@ -1,24 +1,18 @@
+-"""Adapt the fitted MiniMax model to one request's reference compute time."""
++"""Adapt the measured MiniMax whole-batch model to the simulation clock."""
++from .compute_models import ComputeTimeModel
++from .minimax_prefill_batch import estimate_batch_ms
++from hashlib import sha256
++from pathlib import Path
+ 
+-from functools import lru_cache
+-
+-from minimax_prefill import PrefillTimeModel
+-from .compute_models import ComputeTimeModel
+-
+-
+-@lru_cache(maxsize=1)
+-def _model():
+-    return PrefillTimeModel()
++BATCH_SOURCE = "minimax_batch_910b3_125_hmax"
++BATCH_SHA256 = sha256(Path(__file__).with_name("minimax_prefill_batch.py").read_bytes()).hexdigest()
+ 
+ 
+ class MiniMaxPrefillCompute(ComputeTimeModel):
+-    mode = 'prefill_fit'
++    mode = "prefill_fit"
+ 
+     def _estimate_step(self, shapes, decode_tokens):
+-        if len(shapes) != 1 or decode_tokens:
+-            raise ValueError('MiniMax prefill_fit estimates one prefill request at a time')
+-        hit, miss = shapes[0]
+-        model = _model()
+-        estimate = model.estimate(hit, miss)
+-        return dict(mode=self.mode, duration_s=estimate.compute_s, shapes=[(hit, miss)],
+-                    compute_time_source=estimate.source, model_sha256=model.model_sha256)
++        if decode_tokens:
++            raise ValueError("MiniMax prefill_fit is prefill-only")
++        return dict(mode=self.mode, duration_s=estimate_batch_ms(shapes) / 1000,
++                    shapes=shapes, compute_time_source=BATCH_SOURCE, model_sha256=BATCH_SHA256)
+--- a/sim/stack/read_admission.py
++++ b/sim/stack/read_admission.py
+@@ -26,7 +26,7 @@
+         super().on_arrivals(profiles, now_s)
+         for profile in profiles:
+             hint = dict(version=1,
+-                        is_heavy_read=bool(profile.estimated_read_bytes > 0 and super().is_heavy(profile)),
++                        is_heavy_read=False,
+                         estimated_remote_read_bytes=profile.estimated_read_bytes,
+                         threshold_version=self.threshold_version)
+             self.hints[profile.request_id] = hint
