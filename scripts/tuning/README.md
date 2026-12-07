@@ -54,6 +54,8 @@ python D:\Coding\tfs-tuning-1128\tune.py control pause | resume | stop | restart
 
 **「需要人工处理」怎么退出。** 守护进程为安全原因挂起时写 `NEEDS_HUMAN.md`。处理后双击「继续」或运行 `control resume`：它写 `control\RESUME`，守护进程看到后回到中断前的阶段。上一轮没有这条路径，挂起后只能杀进程。
 
+**被搁置的候选。** 流程处理某个候选时连续 5 次出错，会把它标成 `stuck` 并在看板上报警。这是流程自己的缺陷，不是候选的。带着不同的代码启动时，它会自动放回原处再走一次；同一份代码的重启不改变它。
+
 **手工塞一个候选。** 往工作区的 `requests\` 放一个 `candidate_<名字>.json`，内容是 `{"name": "…", "policy": {"admission": {"bandwidth_permits": true, "fair_share_factor": 2.0}}}`。它作为只改取值的候选加入当前这一代，门禁和评价与其它候选相同；取值不在登记表里会被拒绝并把原因显示在看板上。没有开启中的一代时（例如第 0 代），文件留着等到一代开启。干跑用它放入「开关全关、行为应等于普通 TFS」的已知答案候选。
 
 ## 运行中的注意事项
