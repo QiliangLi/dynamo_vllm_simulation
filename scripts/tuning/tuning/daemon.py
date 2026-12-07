@@ -260,11 +260,35 @@ class Daemon:
 
     # ------------------------------------------------------------ the loop
 
+    def resume_stuck(self):
+        """After a start with new code, a candidate the flow set aside gets another try.
+
+        "stuck" means the flow itself raised on a candidate five passes in a row: a defect in the flow,
+        not in the candidate. A deploy restarts the daemon, so a start whose code differs from the code
+        that set the candidate aside (``stuck_code``) puts it back where it was. If the defect is still
+        there it is set aside again five passes later; a relaunch after a crash changes nothing. Without
+        this the first candidate to pass level 2 against the pinned reference stayed set aside for good
+        (c0132, 2026-12-01 22:35, with its five rounds and the stress suite done).
+        """
+        from .search import flow_digest
+        code = flow_digest()
+        back = []
+        for cand in (self.state.get("candidates") or {}).values():
+            if cand.get("status") == "stuck" and cand.get("resume_status") and cand.get("stuck_code") != code:
+                cand.update(status=cand["resume_status"], reason="")
+                cand.pop("step_errors", None)
+                cand.pop("stuck_code", None)
+                back.append(cand["id"])
+        if back:
+            self.alert("新代码启动：把被流程搁置的候选放回原处，再走一次（%s）" % "、".join(back), level="warn")
+            self.log("stuck_resumed", cands=back)
+
     def loop(self):
         self.register_frozen_at_start()
         self.verify_frozen()
         self.log("daemon_start", pid=os.getpid())
         (self.ws / "daemon.pid").write_text(str(os.getpid()))
+        self.resume_stuck()
         while True:
             try:
                 command = self.control()

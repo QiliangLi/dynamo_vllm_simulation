@@ -15,6 +15,7 @@ candidate past level 2, the meta-strategist reviews once (step meta).
 ``Search.step`` advances by one unit of work and returns; it is safe to call it again after a crash.
 """
 import copy
+import hashlib
 import json
 import re
 import shutil
@@ -119,6 +120,12 @@ def level1_wording(items, bands):
                    % (match.group(1), match.group(2), match.group(3), 100 * band,
                       config.LEVEL1_NOISE_MULTIPLE, float(match.group(4))))
     return out
+
+
+def flow_digest():
+    """A fingerprint of the flow's own code: tells a start after a deploy from a relaunch of the same code."""
+    parts = [hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path(__file__).parent.glob("*.py"))]
+    return hashlib.sha256("".join(parts).encode("ascii")).hexdigest()[:16]
 
 
 class Search:
@@ -357,6 +364,13 @@ class Search:
         if not arm:
             return []
         name, spec = arm
+        wanted = {w: n for w, n in missing.items() if n > 0}
+        if not wanted:
+            # Nothing to ask for: every round still missing is already in flight. This path is taken on
+            # every pass while a candidate waits for those rounds. It once went on to max() of an empty
+            # mapping, five passes in a row within half a minute, and the candidate (c0132, the first to
+            # pass level 2 against the pinned reference, 2026-12-01) was set aside as "stuck".
+            return []
         state = self.state
         if not state.get("reference_note"):
             state["reference_note"] = True
@@ -367,7 +381,6 @@ class Search:
         policy = copy.deepcopy(spec["policy"])
         if spec.get("heavy_spread") and "launch" not in policy:
             policy["launch"] = dict(heavy_spread=spec["heavy_spread"])
-        wanted = {w: n for w, n in missing.items() if n > 0}
         ids = []
         for index in range(max(wanted.values())):
             for workload, count in wanted.items():      # round by round: no workload waits for another's twelve
@@ -529,7 +542,7 @@ class Search:
             self.log("candidate_step_error", cand=cand_id, status=status, error=repr(error),
                      trace=traceback.format_exc()[-2000:], count=cand["step_errors"])
             if cand["step_errors"] >= 5:
-                cand.update(resume_status=status, status="stuck",
+                cand.update(resume_status=status, status="stuck", stuck_code=flow_digest(),
                             reason="流程在处理它（%s）时连续出错：%r" % (status, repr(error)[:300]))
                 self.d.alert("候选 %s 被搁置：流程处理它时连续 5 次出错（%r）" % (cand_id, error), level="error")
                 return True

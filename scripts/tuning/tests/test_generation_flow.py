@@ -220,12 +220,18 @@ class GenerationFlow(unittest.TestCase):
                 self.d.collect(run_id, dict(status="done", summary=dict(mean_ttft_s=row["ttft"][index], makespan_s=row["makespan"][index]),
                                             digest=digest_with()))
 
-    def drive(self, limit=600, generations=1):
+    def drive(self, limit=600, generations=1, expect_errors=False):
         search = Search(self.d)
         marked = set()
         for _ in range(limit):
             search.step()
             json.dumps(self.d.state)  # the state is JSON on disk; a tuple key crashed the daemon once
+            # A step confines what it raises to its candidate and writes it down (``advance``), so a flow
+            # test that lets one pass tests nothing: the candidate is set aside five passes later. c0132
+            # of the first real run, the first to pass level 2 against the pinned reference, was lost to
+            # a defect that every driven generation raised and no test looked at.
+            if not expect_errors:
+                self.no_step_errors()
             # ``watch_idle`` marks an active candidate that waits for nothing. One step of that is a hand-off
             # (a proposal is created, its task starts in the next pass); two steps in a row would be a
             # candidate waiting for something that never comes, as generation 18 of the first real run did.
@@ -237,6 +243,11 @@ class GenerationFlow(unittest.TestCase):
                 return
         self.fail("generation did not finish: step=%s statuses=%s" % (
             self.d.state["gen"]["step"], {c: r["status"] for c, r in self.d.state["candidates"].items()}))
+
+    def no_step_errors(self):
+        """No candidate carries a recorded exception from the flow's own step."""
+        self.assertEqual([c for c, r in self.d.state["candidates"].items() if r.get("step_errors")], [],
+                         "the flow raised inside a step")
 
     def runs_of(self, cand_id, tag):
         """{workload: finished runs under ``tag``}."""
@@ -344,8 +355,11 @@ class GenerationFlow(unittest.TestCase):
         original_enqueue = self.fake_enqueue
 
         def one_at_a_time(search_, cand_id, tag, *args, **kwargs):
-            # ``feed`` empties ``enqueued`` after every step, so a request still in it is waiting.
-            if tag == "screen":
+            # ``feed`` empties ``enqueued`` after every step, so a request still in it is waiting. Only a
+            # parameter candidate asks one workload at a time; a proposal asks for all five at once. (The
+            # check used to cover both: it failed on the proposal, the flow confined the failure to that
+            # candidate and wrote it down, and the test passed without anyone seeing it.)
+            if tag == "screen" and self.d.state["candidates"][cand_id]["kind"] == "param":
                 self.assertEqual([e for e in self.enqueued if e[0] == cand_id and e[1] == "screen"], [],
                                  "a second level-1 round was asked for while one was still waiting")
             original_enqueue(cand_id, tag, *args, **kwargs)
@@ -757,10 +771,12 @@ class GenerationFlow(unittest.TestCase):
         for _ in range(400):
             search.step()
             self.feed(reference=False)
+            self.no_step_errors()
             if min(self.runs_of(good, "confirm").values()) >= config.CONFIRM_RUNS and len(state["candidates"][good]["attack_specs"]) == len(config.STRESS_SPECS):
                 break
         search.step()                                    # the step that finds the candidate complete
         self.feed(reference=False)
+        self.no_step_errors()
         self.assertEqual(state["candidates"][good]["status"], "confirm")
         self.assertNotIn("decision", state["candidates"][good])
         self.assertNotIn("idle_since", state["candidates"][good])
@@ -770,9 +786,19 @@ class GenerationFlow(unittest.TestCase):
         waiting = [r for r in state["queue"] if read_json(self.tmp / "runs" / r / "spec.json").get("tag") == "factory"]
         self.assertEqual(len(waiting), 5 * (config.MAX_CONFIRM_RUNS - 3))
         self.assertEqual(state["reference_arm"], "snapshot-tfs")        # pinned: the arm stage 0 ranked first
+        # Then every round still missing is in flight. Each further pass has nothing to ask for and must
+        # simply keep the candidate waiting. c0132 of the first real run (2026-12-01 22:35) was set aside
+        # after five such passes raised in a row: nothing was left to queue and the code took max() of it.
+        self.assertEqual(search.queue_reference({w: 0 for w in W}), [])
+        for _ in range(8):
+            search.step()
+            self.feed(reference=False)
+            self.no_step_errors()
+        self.assertEqual((state["candidates"][good]["status"], len(state["queue"])), ("confirm", 60))
         for _ in range(600):
             search.step()
             self.feed()
+            self.no_step_errors()
             if state.get("history"):
                 break
         self.assertEqual(state["champion"], good)
@@ -853,7 +879,7 @@ class GenerationFlow(unittest.TestCase):
         Search.at_screen = raising
         try:
             self.bad_lab = "B"
-            self.drive()
+            self.drive(expect_errors=True)
         finally:
             Search.at_screen = original
         state = self.d.state
@@ -866,6 +892,17 @@ class GenerationFlow(unittest.TestCase):
         # The other proposal was not held up: it was screened and promoted.
         self.assertEqual(state["champion"], "c0001")
         self.assertEqual(len(state["history"]), 1)
+        # "Stuck" is the flow's own doing. A relaunch of the same code leaves it where it is; a start
+        # with other code puts it back where it was. (c0132 of the first real run stayed set aside for
+        # good: the fix came six days later, and nothing gave it another try.)
+        from tuning.search import flow_digest
+        self.assertEqual(stuck["stuck_code"], flow_digest())
+        self.d.resume_stuck()
+        self.assertEqual(state["candidates"]["c0002"]["status"], "stuck")
+        stuck["stuck_code"] = "the code of an earlier deploy"      # or none at all, for a candidate set aside before this
+        self.d.resume_stuck()
+        self.assertEqual((stuck["status"], stuck.get("step_errors"), stuck["reason"]), ("screen", None, ""))
+        self.assertTrue(any("放回原处" in a["text"] and "c0002" in a["text"] for a in state["alerts"]))
 
     def test_proposals_that_finish_at_different_times_are_both_picked_up(self):
         """Generation 4 of the previous run lost two of its three proposals: the step moved on as soon as
