@@ -17,13 +17,13 @@
 
 ## 运行仿真
 
-在 Linux 或 WSL 的交付仓库根目录运行。环境沿用已有的 CPU vLLM 和 Dynamo 1.2 构建。首次安装步骤见[服务器仿真环境说明](服务器三实例仿真.md)。下面的示例直接读取仓库内的 Mooncake Synthetic 720 条、35 秒档，也可换成同格式的 JSONL 或 gzip 文件。到达时刻取自输入文件。
+在 Linux 或 WSL 的交付仓库根目录运行。环境沿用已有的 CPU vLLM 和 Dynamo 1.2 构建。首次安装步骤见[服务器仿真环境说明](服务器三实例仿真.md)。[多批次 benchmark](../benchmark/mutibatch/README.md)提供 540、720 和 3,993 条冻结输入。下面用 720 条、30 秒档演示。运行器从 JSONL 或 gzip 文件读取计划到达时间。
 
 ```bash
 export DV_PYTHON="$PWD/dynamo_vllm_cpu_sim/.venv/bin/python"
 export DYNAMO_PYTHON_DIR="$HOME/.cache/dynamo-server-sim/build-1.2/python"
 # 如果 Ascend 上游源码单独安装，设置 DV_UPSTREAM 为包含 ascend/ 的目录
-TRACE="$PWD/benchmark/mooncake_syntheticp625_720_35s_4_25GBps/trace.jsonl.gz"
+TRACE="$PWD/benchmark/mutibatch/mooncake_synthetic_720_30s_4_25GBps/trace.jsonl.gz"
 OUT=$(mktemp -d "$HOME/prefill-pairing.XXXXXX")
 
 (

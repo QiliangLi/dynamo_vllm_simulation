@@ -11,6 +11,7 @@ import re
 import shutil
 
 ROOT=Path(__file__).resolve().parent
+COLLECTION='mutibatch'
 NAME=re.compile(r'([a-z0-9]+)_([a-z0-9]+)_([1-9][0-9]*)_([0-9]+(?:\.[0-9]+)?)s_([1-9][0-9]*)_([0-9]+(?:\.[0-9]+)?)GBps')
 read=lambda p:json.loads(p.read_text(encoding='utf-8'))
 
@@ -23,7 +24,7 @@ def sha(path):
 def manifests():
     result=[]
     for folder in sorted(ROOT.iterdir()):
-        if not folder.is_dir() or folder.name.startswith(('.', '__')):continue
+        if not folder.is_dir() or folder.name==COLLECTION or folder.name.startswith(('.', '__')):continue
         if not NAME.fullmatch(folder.name):raise ValueError(f'Invalid benchmark name: {folder.name}')
         m=read(folder/'manifest.json')
         if m['case']!=folder.name:raise ValueError(f'Manifest name differs: {folder.name}')
@@ -231,7 +232,9 @@ def export(case,output,dynamo_python=None,quiet=False):
     return result
 
 def catalog_text():
-    lines=['# Benchmark目录','','本表从各文件夹的 manifest.json 生成。新增负载后运行 python benchmark/manage.py catalog 更新。','',
+    command='python benchmark/manage.py'
+    if ROOT.name==COLLECTION:command+=f' --collection {COLLECTION}'
+    lines=['# Benchmark目录','',f'本表从各文件夹的 manifest.json 生成。新增负载后运行 {command} catalog 更新。','',
            '| Benchmark（点击查看说明） | 来源 / 特征 | 请求数 / 窗口 | 实例 / 带宽 | 新计算 token（比例） | 读取 GB | 类别数量 | 计算模型 / 反馈 | 支持状态 |',
            '|---|---|---|---|---|---|---|---|---|']
     for m in manifests():
@@ -239,6 +242,7 @@ def catalog_text():
         model=cfg['compute'].get('batch_time_model',cfg['compute']['mode'])
         status='可运行' if m['portable_runner_status']=='supported' else '仅校验、导出'
         if m.get('trace_format')=='server_stack_v1' and m.get('four_worker_runner', True):status='[四实例入口](../docs/四实例25GB运行指南.md)'
+        if ROOT.name==COLLECTION:status='[配对仿真入口](../../docs/prefill-pairing.md)'
         lines.append(f"| [{m['case']}]({m['case']}/README.md) | {m['source']} / {m['feature']} | {m['requests']} / {m['arrival_window_s']:g}s | {m['workers']} / {m['shared_storage_Bps']/1e9:g} GB/s | {m['new_tokens']}（{m['new_pct']:.6f}%） | {m['read_bytes']/1e9:.6f} | {classes} | {model} / {m['execution_feedback']} | {status} |")
     lines+=['','## 来源与构造说明','']
     for m in manifests():
@@ -259,9 +263,11 @@ def catalog_text():
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='action',required=True)
+    parser.add_argument('--collection',choices=[COLLECTION],help='选择单独的 benchmark 集合')
     sub.add_parser('list');sub.add_parser('verify');p=sub.add_parser('catalog');p.add_argument('--check',action='store_true')
     p=sub.add_parser('export');p.add_argument('case');p.add_argument('--output',type=Path,required=True);p.add_argument('--dynamo-python',type=Path)
     args=parser.parse_args()
+    if args.collection:ROOT=ROOT/args.collection
     if args.action=='list':print('\n'.join(case_names()))
     elif args.action=='verify':print(json.dumps(verify(),ensure_ascii=False,indent=2))
     elif args.action=='catalog':
