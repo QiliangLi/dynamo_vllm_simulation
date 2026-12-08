@@ -13,7 +13,8 @@ LIGHT_ORDER = os.environ["SIM_PREFILL_LIGHT_ORDER"]
 AUDIT = Path(os.environ["SIM_STACK_STEP_LOG"]).with_suffix(".bandwidth.jsonl").open("w", buffering=1)
 LIGHT_AGING_ROUNDS = 4
 AGING = LIGHT_ORDER == "fit-strict-aging"
-SWITCHING_ORDERS = ("fit-strict", "fit-strict-aging")
+LIGHT_FCFS = LIGHT_ORDER == "fit-strict-fcfs"
+SWITCHING_ORDERS = ("fit-strict", "fit-strict-aging", "fit-strict-fcfs")
 SHORT_BATCH = os.getenv("SIM_PREFILL_SHORT_BATCH") == "1"
 AGING_AUDIT = (Path(os.environ["SIM_STACK_STEP_LOG"]).with_suffix(".aging.jsonl").open("w", buffering=1)
                if AGING else None)
@@ -148,7 +149,10 @@ class PrefillBatchV2(MinimalPrefillBatch):
                        key=lambda r: r.arrival_time, default=None)
         request = aged
         if request is None:
-            request, _ = min(candidates, key=lambda pair: self.savings_key(*pair, budget))
+            if LIGHT_FCFS:
+                request, _ = min(candidates, key=lambda pair: pair[0].arrival_time)
+            else:
+                request, _ = min(candidates, key=lambda pair: self.savings_key(*pair, budget))
         if AGING:
             self.overtaken.pop(request.request_id, None)
             chosen_position = self.light_view[request.request_id][0]
@@ -158,7 +162,8 @@ class PrefillBatchV2(MinimalPrefillBatch):
                 and not self.scheduler._is_blocked_waiting_status(r.status)
             ]
         del self.light_view[request.request_id]
-        self.selection = ("score_light", self.read_bytes, self.compute_s)
+        reason = "fcfs_light" if LIGHT_FCFS else "score_light"
+        self.selection = (reason, self.read_bytes, self.compute_s)
         self.light_budget = budget
         self.light_audit = dict(scored=len(candidates), max_scored_Bps=max(p.demand_Bps for _,p in candidates),
                                 threshold_Bps=self.threshold if self.threshold != float("inf") else None)
@@ -204,7 +209,7 @@ class PrefillBatchV2(MinimalPrefillBatch):
         if self.selection is not None:
             reason, before_bytes, before_compute_s = self.selection
             extra = dict(reentered=self.reentered, blocked_id=self.marker[0] if self.marker else None)
-            if reason == "score_light":
+            if reason in ("score_light", "fcfs_light"):
                 if AGING:
                     self.overtaken.update((r.request_id, r) for r in self.bypassed)
                 self.resume_a = self.marker_fits(self.light_budget - new_tokens)

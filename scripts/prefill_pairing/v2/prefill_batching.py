@@ -83,7 +83,7 @@ if request is None:
     body = tree.body[0].body
     result, = (index for index, node in enumerate(body)
                if ast.unparse(node) == "return scheduler_output")
-    if os.environ["SIM_PAIRING_VERSION"] == "v2.3":
+    if os.environ["SIM_PAIRING_VERSION"] in ("v2.3", "v2.4.1"):
         body.insert(result, ast.parse("if prefill_batch is not None: prefill_batch.finish_aging(num_scheduled_tokens)").body[0])
         result += 1
     body.insert(result, ast.parse("self._report_prefill_bandwidth(scheduler_output, prefill_batch)").body[0])
@@ -105,6 +105,12 @@ def report_bandwidth(scheduler, output, batch):
         connector.worker_id, loads, demand, scheduler._batch_cached_Bps)
 
 
+def stage_bandwidth_report(scheduler, output, batch):
+    metadata = output.kv_connector_metadata
+    demand = batch.read_bytes / batch.compute_s if metadata.loads else 0.0
+    metadata.prefill_bandwidth = demand, scheduler._batch_cached_Bps
+
+
 def install(scheduler_class, config):
     from sim.stack.layerwise import layer_spec
     storage = config["storage"]
@@ -121,7 +127,9 @@ def install(scheduler_class, config):
     scheduler_class._batch_read_latency_s = storage["read_latency_s"]
     scheduler_class._batch_read_startup = spec["startup"]
     scheduler_class._batch_cached_Bps = INITIAL_BPS
-    scheduler_class._report_prefill_bandwidth = report_bandwidth
+    scheduler_class._report_prefill_bandwidth = (
+        stage_bandwidth_report if os.environ["SIM_PAIRING_VERSION"] in ("v2.4.1", "v2.5.0") else report_bandwidth
+    )
     scheduler_class._refresh_completed_prefill_bandwidth = refresh_completed_bandwidth
     from sim.stack.pairing_v2 import PrefillBatchV2
 
