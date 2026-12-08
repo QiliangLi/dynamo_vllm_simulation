@@ -7,7 +7,7 @@ if [[ $# != 3 ]]; then
 fi
 version=$1
 case "$version" in
-    v0|v1|v2|v2.2.1|v2.2.2|v2.3) ;;
+    v0|v1|v2|v2.2.1|v2.2.2|v2.3|v2.4.1|v2.5.0) ;;
     *) echo "Unknown prefill pairing version: $version" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,9 +39,10 @@ if [[ $version != v0 ]]; then cp "$here/hint_profile.py" "$stack/"; fi
 case "$version" in
     v2.2.1) export SIM_PREFILL_LIGHT_ORDER=fit-strict-once ;;
     v2.2.2) export SIM_PREFILL_LIGHT_ORDER=fit-strict ;;
-    v2.3) export SIM_PREFILL_LIGHT_ORDER=fit-strict-aging SIM_PREFILL_SHORT_BATCH=1 ;;
+    v2.3|v2.4.1) export SIM_PREFILL_LIGHT_ORDER=fit-strict-aging SIM_PREFILL_SHORT_BATCH=1 ;;
+    v2.5.0) export SIM_PREFILL_LIGHT_ORDER=fit-strict-fcfs SIM_PREFILL_SHORT_BATCH=1 ;;
 esac
-case "$version" in v2.2.*|v2.3) cp "$here/v22/pairing_v2.py" "$stack/";; esac
+case "$version" in v2.2.*|v2.3|v2.4.1|v2.5.0) cp "$here/v22/pairing_v2.py" "$stack/";; esac
 if [[ $trace == *.gz ]]; then
     gzip -dc "$trace" > "$out/trace.jsonl"
     trace="$out/trace.jsonl"

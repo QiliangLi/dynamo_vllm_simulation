@@ -254,7 +254,7 @@
  import math
  import time
  from sim.stack.storage_progress import completion_mode
-@@ -90,6 +91,7 @@
+@@ -90,9 +91,15 @@
          self.resident = set()
          self.submitted = set()
          self.ready = set()
@@ -262,7 +262,15 @@
          self.completion_mode = completion_mode(config)
  
      def install(self, metadata):
-@@ -133,8 +135,10 @@
++        report = getattr(metadata, "prefill_bandwidth", None)
++        if report is not None:
++            demand, cached = report
++            estimate = self.storage.report_prefill_bandwidth(self.worker, metadata.loads, demand, cached)
++            self.completed_estimates.append(estimate)
+         for rid, load in getattr(metadata, "loads", {}).items():
+             if rid in self.loads:
+                 raise RuntimeError("repeated layerwise external load/preemption unsupported")
+@@ -133,8 +140,10 @@
              if self.completion_mode == "notify":
                  results = {rid:self.storage.layer_result(rid, layer) for rid in waiting}
                  result = dict(ready=list(results), completed_s={rid:r["completed_s"] for rid,r in results.items()})
@@ -273,7 +281,7 @@
              for rid in result["ready"]:
                  self.ready.add((rid,layer))
                  self.emit("layer_read_observed",layer=layer,rid=rid,
-@@ -144,6 +148,9 @@
+@@ -144,6 +153,9 @@
                      if self.observer:
                          self.observer.completed(rid)
              waiting = [rid for rid in waiting if (rid,layer) not in self.ready]

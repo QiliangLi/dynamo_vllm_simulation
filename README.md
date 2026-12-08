@@ -1,6 +1,6 @@
 # TFS与Mooncake360实验分支
 
-四实例 prefill 读算配对见[六个策略版本与运行入口](docs/prefill-pairing.md)。支持在同一份 trace 上切换 V0、V1、V2、V2.2.1、V2.2.2、V2.3。
+四实例 prefill 读算配对见[策略版本与运行入口](docs/prefill-pairing.md)。支持在同一份 trace 上切换 V0、V1、V2、V2.2.1、V2.2.2、V2.3、V2.4.1、V2.5.0。
 
 四实例 MiniMax 仿真使用[共享 25 GB/s 运行指南](docs/四实例25GB运行指南.md)。同一入口可运行 ABC408、ABC540、Mooncake 和两版 AgentX。
 

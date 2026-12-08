@@ -1,6 +1,6 @@
 # 四实例 prefill 读算配对运行入口
 
-六个版本共用一个 CPU 仿真入口。把版本作为第一个参数传入，第二个参数给冻结的 trace，第三个参数给新的结果目录。Dynamo 负责路由，组批发生在目标 worker 的 vLLM 等待队列中。候选选中后，原生调度器继续查 KV 命中、分配块并扣除 token 预算。
+各版本共用一个 CPU 仿真入口。把版本作为第一个参数传入，第二个参数给冻结的 trace，第三个参数给新的结果目录。Dynamo 负责路由，组批发生在目标 worker 的 vLLM 等待队列中。候选选中后，原生调度器继续查 KV 命中、分配块并扣除 token 预算。
 
 ## 版本和代码位置
 
@@ -12,6 +12,8 @@
 | `v2.2.1` | 首条优先最老重读。之后按 FCFS 加入合批后仍放得进带宽预算的重读。转到轻读评分后，本批只选轻读。 | [V2.2 共用选批代码](../scripts/prefill_pairing/v22/pairing_v2.py) | `--prefill-pairing v2.2.1` |
 | `v2.2.2` | 进入轻读阶段时记下需求最小的可选重读。轻读入批后，如果这条重读重新放得下，就切回重读阶段。 | [V2.2 阶段切换](../scripts/prefill_pairing/v22/pairing_v2.py) | `--prefill-pairing v2.2.2` |
 | `v2.3` | 在 V2.2.2 上增加轻读老化和短零读快跑。符合条件的轻读被跳过至少四轮后可在轻读阶段优先。空批有至少三条合格短零读时，先尝试独立成批。 | [V2.3 短批和老化](../scripts/prefill_pairing/v22/pairing_v2.py) | `--prefill-pairing v2.3` |
+| `v2.4.1` | 异步原策略。保留 V2.3 轻读收益评分、老化和短零读快跑。批次开始执行时上报带宽需求，保留读完反馈。 | [执行开始上报](../scripts/prefill_pairing/v2/prefill_batching.py) | 仅有仿真实现 |
+| `v2.5.0` | 异步轻读 FCFS。B 阶段按到达时间选轻读，关闭轻读老化。沿用 V2.4.1 的带宽反馈、短零读快跑以及由 B 切回重读阶段的规则。 | [轻读 FCFS](../scripts/prefill_pairing/v22/pairing_v2.py) | 仅有仿真实现 |
 
 从 V1 开始，P75 指本 worker 本步队首最多 128 条可选请求中的正带宽需求分位数。配对评分使用同一步的可用带宽估计，对比已有批和候选分开执行、合批执行的预计耗时。V2.2 的带宽约束用于判断是否继续加重读。首条重读可以独自超过预算。
 
@@ -28,7 +30,7 @@ OUT=$(mktemp -d "$HOME/prefill-pairing.XXXXXX")
 
 (
 set -e
-for VERSION in v0 v1 v2 v2.2.1 v2.2.2 v2.3; do
+for VERSION in v0 v1 v2 v2.2.1 v2.2.2 v2.3 v2.4.1 v2.5.0; do
     bash scripts/prefill_pairing/run.sh "$VERSION" "$TRACE" "$OUT/$VERSION"
 done
 )
@@ -36,7 +38,7 @@ done
 
 只跑一版时，直接执行 `bash scripts/prefill_pairing/run.sh v2.3 "$TRACE" "$OUT/v23-single"`。各轮顺序启动四个 worker，共用固定端口。运行器在每轮输出下准备独立的 `harness/`。请求结果位于 `run/report.json`，调度步骤位于 `run/worker*.steps.jsonl`，存储统计位于 `run/storage.final.json`。
 
-这套配置使用四实例、共享 25 GB/s、每实例最多 8 条序列、每步 49,152 token 和 125 个工况的 MiniMax Hmax 批计算模型。仿真的 Dynamo 排队阈值为 100。切换以上六个参数只切换 worker 组批策略。[运行入口](../scripts/prefill_pairing/run.sh) · [仿真配置](../scripts/prefill_pairing/config.json)
+这套配置使用四实例、共享 25 GB/s、每实例最多 8 条序列、每步 49,152 token 和 125 个工况的 MiniMax Hmax 批计算模型。仿真的 Dynamo 排队阈值为 100。V2.4.1 和 V2.5.0 都使用异步调度，每实例批次队列深度为 2。[运行入口](../scripts/prefill_pairing/run.sh) · [仿真配置](../scripts/prefill_pairing/config.json)
 
 ## 服务器上复用已 prepare 的 seed
 
