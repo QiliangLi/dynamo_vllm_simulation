@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=78.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamo-tfs-12"
+version = "2.5.0"
+description = "Version-pinned TFS control and worker integration for Dynamo 1.2"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28,<0.29", "fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
+
+[project.scripts]
+tfs12-central = "tfs_runtime.central:main"
+tfs12-worker = "tfs_runtime.worker:main"
+
+[project.entry-points."vllm.general_plugins"]
+tfs12 = "tfs_runtime.worker:install"
+
+[tool.setuptools.packages.find]
+include = ["tfs_runtime*", "sim*", "minimax_prefill*"]
+
+[tool.setuptools.package-data]
+minimax_prefill = ["model.json"]

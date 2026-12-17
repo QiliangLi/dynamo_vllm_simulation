@@ -1,0 +1,33 @@
+{
+  "commit": "f5a346f02c2cafcb6b98aa3eb1125c982947786b",
+  "files": {
+    "_a2_customer/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "reference/test_od_kv_storage_connector.py": "daa4b0cf27f1ee6b934a147fe54eeb46858b42c64c449645685ae852ff9eeb59",
+    "reference/test_od_kv_storage_grouped_load.py": "e7f1e3cd68756f840ce0d660da417bf5223ee2a85c5f2c5be5c9b11de92adef9",
+    "reference/test_od_kv_storage_pd_producer.py": "5b206e78754fe40cfc84fb93cd1dd26266dde932c80cb3e435a36858999c1be1",
+    "reference/factory.py": "95b05e2db03635341169899c62344ceb20e32aef419a57a56192aecfa8099770",
+    "_a2_customer/upstream/common.py": "172f98d5494c63b680ff5ab382035fb06c9ac33e41680c196dd68057485cf2c2",
+    "_a2_customer/upstream/mock_connector.py": "197ba855145b5af36d7618e4529b5d32ea5b8441a5cd26797027ee3c4a27371f",
+    "_a2_customer/upstream/mooncake_plugin.py": "1acf03f6ebad91cd291703c62ce0a1ac308d26841264001b6e96caa6b50fcee6",
+    "_a2_customer/upstream/od_kv_storage_connector.py": "e84419d6566927282b54ea8a2a2cd75ef1c6195a1a4a3f5656728b866c55449a",
+    "_a2_customer/upstream/scheduler.py": "ff47a5200d740b54bfcc4324079c9696df9594c98f2899fb815ac6744d56f8f6",
+    "_a2_customer/upstream/task_queue.py": "d7060ca7ab68d89bb789dfe4205618a8f79e96a5fcbbc1d0fa30d531b7b69659",
+    "_a2_customer/upstream/worker.py": "d6ada4363e4f615b333c3af7456fe9e2daa9f33d493c75f3d3e9f0ac8af9cef7",
+    "_a2_customer/upstream/xpu_interface.py": "80fa600b4d4fe55c5ef31149a99496de9bb5d86ebb2fe02645305702a29a6904",
+    "_a2_customer/adapter/worker.py": "e9c70b5275d66b04a297018f3b7740224b997d339d8473bb158dbe53b6b6314b",
+    "_a2_customer/adapter/scheduler.py": "9ef188418fbb0d67a3f51e4025650f9ffc268b2e0d699e42269decde5d634dea",
+    "_a2_customer/adapter/od_kv_storage_connector.py": "d3185dd1f871b509d781a0ddc64c22d20a37cc9e6db640e4abb854395feabdb4",
+    "_a2_customer/adapter/od_event_bridge.py": "169a9aa3ba027d6785a6edd1c5824c72815d0f61b149d71cc1d1bfb1a5164aa4",
+    "_a2_customer/adapter/od_timeline.py": "3e2e1082a8bd65a8b7dabc2fb9f8fc195644ebe08c3503f93f8bc97f531035fd",
+    "_a2_customer/adapter/od_tp_event_guard.py": "e260f7a67fb11f5a026505651a819af83e83c602a532b61209ad9e7601d793d4",
+    "install.py": "f66ff41a53fb3acbbf9bb9fab32812c2e8a54436f2463e91104fb5d683df1b75",
+    "selector.py": "3cdad55c291e1ab1825bcde6479e9b582897278e4152462a7b322f5c8028b774",
+    "README.md": "869ba86467dd92040d2c0d622bb2607484489853ff20436ef811248126817b6d",
+    "verify.py": "098796baee7b15cd8598d059cf624237c419af8c1dbe3006f4d053d66d6e5a7e",
+    "compare.sh": "010a462d7d4efbd387b7ff97234de0dcc71df3a92d7612a16b79fc8153418594",
+    "timeline.py": "79c7674a20182c6b709fb994dc5fd9872d4f77abb186f485a02478393a4273da",
+    "profile_stats.py": "c902b0e46b5a95f535b93fcb9638406e8b117340902dfb1afae33f3142d4764b",
+    "profile_replay.sh": "f4ddc8158eee6441e5249788f4f6d528d959981bfd6927c469a2b11e651de920",
+    "profile_write_720.py": "040472ad1d3d26c71563af39e04ab411a7e725aff9b4b3cfbfef68bd216038b4"
+  }
+}

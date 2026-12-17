@@ -1,0 +1,1363 @@
+diff --git a/components/src/dynamo/vllm/args.py b/components/src/dynamo/vllm/args.py
+--- a/components/src/dynamo/vllm/args.py
++++ b/components/src/dynamo/vllm/args.py
+@@ -325,7 +325,7 @@
+ def create_kv_events_config(
+     dynamo_config: Config, engine_config: AsyncEngineArgs
+ ) -> Optional[KVEventsConfig]:
+-    """Create KVEventsConfig for prefix caching if needed."""
++    """Honor explicit KV events config independently of local prefix caching."""
+     if dynamo_config.disaggregation_mode == DisaggregationMode.DECODE:
+         logger.info(
+             "Decode worker detected (disaggregation_mode=decode): "
+@@ -333,13 +333,9 @@
+         )
+         return None
+ 
+-    # If prefix caching is not enabled, no events config needed
+-    if not engine_config.enable_prefix_caching:
+-        logger.info("No kv_events_config required: prefix caching is disabled")
+-        return None
+-
+-    # If user provided their own config, use that
+-    if c := getattr(engine_config, "kv_events_config"):
++    # External connectors can publish events with local prefix caching disabled.
++    # Enable this only through an explicit user-provided events config.
++    if c := getattr(engine_config, "kv_events_config", None):
+         if not c.enable_kv_cache_events:
+             logger.warning(
+                 "User provided --kv_events_config which set enable_kv_cache_events to False (default). "
+@@ -347,6 +343,11 @@
+             )
+         logger.info(f"Using user-provided kv_events_config {c}")
+         return c
++
++    # No explicit events config: preserve the existing disabled default.
++    if not engine_config.enable_prefix_caching:
++        logger.info("No kv_events_config required: prefix caching is disabled")
++        return None
+ 
+     return None
+ 
+diff --git a/components/src/dynamo/vllm/handlers.py b/components/src/dynamo/vllm/handlers.py
+--- a/components/src/dynamo/vllm/handlers.py
++++ b/components/src/dynamo/vllm/handlers.py
+@@ -423,7 +423,27 @@
+         dynamic_default = max(1, model_max_len - input_length)
+         sampling_params.max_tokens = dynamic_default
+ 
+-    return sampling_params
++    # Connector options are independent of TFS and must not replace its metadata.
++    kv_params = (request.get("extra_args") or {}).get("kv_transfer_params")
++    if kv_params is not None:
++        merge_kv_transfer_params(sampling_params, kv_params)
++
++    # Keep the native three-argument API. Do not forward the 1.5-only enable_rl argument.
++    from dynamo.vllm.tfs_metadata import apply_tfs_metadata
++
++    return apply_tfs_metadata(
++        sampling_params, request, enabled=os.environ.get("DYN_TFS_VLLM") == "1"
++    )
++
++
++def merge_kv_transfer_params(params, kv_params):
++    """Merge connector options without mutating shared sampling defaults."""
++    extra = dict(params.extra_args or {})
++    extra["kv_transfer_params"] = {
++        **(extra.get("kv_transfer_params") or {}),
++        **kv_params,
++    }
++    params.extra_args = extra
+ 
+ 
+ def build_sampling_params_openai(
+@@ -478,6 +498,9 @@
+     # Handle min_tokens (custom extension)
+     if "min_tokens" in request and request["min_tokens"] is not None:
+         sampling_params.min_tokens = request["min_tokens"]
++
++    if request.get("kv_transfer_params") is not None:
++        merge_kv_transfer_params(sampling_params, request["kv_transfer_params"])
+ 
+     return sampling_params
+ 
+@@ -2373,7 +2396,8 @@
+         if kv_params is not None:
+             if sampling_params.extra_args is None:
+                 sampling_params.extra_args = {}
+-            sampling_params.extra_args["kv_transfer_params"] = kv_params
++            # Retain request options absent from the prefill handoff.
++            merge_kv_transfer_params(sampling_params, kv_params)
+             logger.debug(
+                 f"Using disaggregated params from prefill for request {request_id}"
+             )
+@@ -2623,9 +2647,7 @@
+         # Configure for prefill-only mode with remote decode
+         if sampling_params.extra_args is None:
+             sampling_params.extra_args = {}
+-        sampling_params.extra_args["kv_transfer_params"] = {
+-            "do_remote_decode": True,
+-        }
++        merge_kv_transfer_params(sampling_params, {"do_remote_decode": True})
+         sampling_params_defaults = {
+             "do_remote_prefill": False,
+             "remote_engine_id": None,
+diff --git a/components/src/dynamo/vllm/llm_engine.py b/components/src/dynamo/vllm/llm_engine.py
+--- a/components/src/dynamo/vllm/llm_engine.py
++++ b/components/src/dynamo/vllm/llm_engine.py
+@@ -32,7 +32,7 @@
+ from dynamo.llm import ModelInput
+ from dynamo.vllm.args import parse_args
+ 
+-from .handlers import build_sampling_params
++from .handlers import build_sampling_params, merge_kv_transfer_params
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -171,7 +171,7 @@
+                 )
+             if sampling_params.extra_args is None:
+                 sampling_params.extra_args = {}
+-            sampling_params.extra_args["kv_transfer_params"] = kv_params
++            merge_kv_transfer_params(sampling_params, kv_params)
+ 
+         gen = self.engine_client.generate(prompt, sampling_params, request_id)
+ 
+diff --git a/components/src/dynamo/vllm/main.py b/components/src/dynamo/vllm/main.py
+--- a/components/src/dynamo/vllm/main.py
++++ b/components/src/dynamo/vllm/main.py
+@@ -290,7 +290,7 @@
+ ) -> Optional[list[KvEventPublisher]]:
+     """
+     list[KvEventPublisher] | None
+-    Set up KV event publishers for prefix caching if enabled.
++    Set up KV event publishers when explicitly enabled, including external caches.
+     Creates one publisher per dp_rank since each dp_rank publishes to a different port.
+     Args:
+         config: Worker configuration
+@@ -300,11 +300,8 @@
+         consolidator_port: Port where kv event consolidator publishes (default: 5558)
+ 
+     Returns:
+-        List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
+-    """
+-    if not config.engine_args.enable_prefix_caching:
+-        return None
+-
++        List of KvEventPublisher instances (one per dp_rank) when KV events are enabled, None otherwise.
++    """
+     # Skip KV event publishing for decode workers
+     if config.disaggregation_mode == DisaggregationMode.DECODE:
+         logger.info("Skipping KV event publisher setup for decode worker")
+diff --git a/lib/bindings/python/Cargo.toml b/lib/bindings/python/Cargo.toml
+--- a/lib/bindings/python/Cargo.toml
++++ b/lib/bindings/python/Cargo.toml
+@@ -23,6 +23,7 @@
+ 
+ [features]
+ default = []
++tfs-admission = ["dynamo-llm/tfs-admission", "dynamo-kv-router/tfs-admission"]
+ media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
+ kv-indexer = ["dep:clap", "dep:tracing-subscriber"]
+ kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
+diff --git a/lib/kv-router/Cargo.toml b/lib/kv-router/Cargo.toml
+--- a/lib/kv-router/Cargo.toml
++++ b/lib/kv-router/Cargo.toml
+@@ -14,6 +14,7 @@
+ 
+ [features]
+ default = []
++tfs-admission = ["dep:serde_json"]
+ metrics = ["dep:prometheus"]
+ runtime-protocols = ["dep:dynamo-runtime"]
+ bench = []
+diff --git a/lib/kv-router/src/lib.rs b/lib/kv-router/src/lib.rs
+--- a/lib/kv-router/src/lib.rs
++++ b/lib/kv-router/src/lib.rs
+@@ -8,6 +8,8 @@
+ 
+ mod active_set;
+ pub(crate) mod cleanup;
++#[cfg(feature = "tfs-admission")]
++pub mod pending_score;
+ 
+ pub mod indexer;
+ pub mod protocols;
+diff --git a/lib/kv-router/src/scheduling/config.rs b/lib/kv-router/src/scheduling/config.rs
+--- a/lib/kv-router/src/scheduling/config.rs
++++ b/lib/kv-router/src/scheduling/config.rs
+@@ -650,7 +650,17 @@
+     /// When false, the router skips starting the KV event subscription entirely,
+     /// avoiding the need to query workers for their local indexer state.
+     pub fn should_subscribe_to_kv_events(&self) -> bool {
+-        self.use_kv_events && self.overlap_score_credit > 0.0
++        let tfs = {
++            #[cfg(feature = "tfs-admission")]
++            {
++                crate::pending_score::enabled()
++            }
++            #[cfg(not(feature = "tfs-admission"))]
++            {
++                false
++            }
++        };
++        self.use_kv_events && (self.overlap_score_credit > 0.0 || tfs)
+     }
+ }
+ 
+diff --git a/lib/kv-router/src/scheduling/local.rs b/lib/kv-router/src/scheduling/local.rs
+--- a/lib/kv-router/src/scheduling/local.rs
++++ b/lib/kv-router/src/scheduling/local.rs
+@@ -192,6 +192,8 @@
+             .and_then(|cfg| cfg.track_prefill_tokens)
+             .unwrap_or(self.track_prefill_tokens_default);
+         let request = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id,
+             token_seq,
+             isl_tokens,
+diff --git a/lib/kv-router/src/scheduling/policy.rs b/lib/kv-router/src/scheduling/policy.rs
+--- a/lib/kv-router/src/scheduling/policy.rs
++++ b/lib/kv-router/src/scheduling/policy.rs
+@@ -132,6 +132,8 @@
+             .map(|(worker, overlap)| (*worker, *overlap as usize * 16))
+             .collect();
+         SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: None,
+             token_seq: None,
+             isl_tokens,
+diff --git a/lib/kv-router/src/scheduling/queue.rs b/lib/kv-router/src/scheduling/queue.rs
+--- a/lib/kv-router/src/scheduling/queue.rs
++++ b/lib/kv-router/src/scheduling/queue.rs
+@@ -234,11 +234,34 @@
+     /// Run the full scheduling pipeline for a single request:
+     /// compute potential load -> select worker -> respond -> book via add_request.
+     async fn admit_one(&self, mut request: SchedulingRequest, decay_now: Instant) {
++        #[cfg(feature = "tfs-admission")]
++        let tfs_enabled = request.update_states && crate::pending_score::enabled();
++        #[cfg(feature = "tfs-admission")]
++        let (decode_blocks, prefill_tokens) = if tfs_enabled {
++            let mut snapshot =
++                crate::pending_score::score_snapshot(request.maybe_request_id.as_deref());
++            let result = self.slots.tfs_potential_blocks_and_tokens_at(
++                request.token_seq.as_deref(),
++                &request.prefill_token_deltas(),
++                decay_now,
++                &mut snapshot,
++            );
++            request.tfs_score = Some(snapshot);
++            result
++        } else {
++            self.slots.potential_blocks_and_tokens_at(
++                request.token_seq.as_deref(),
++                &request.prefill_token_deltas(),
++                decay_now,
++            )
++        };
++        #[cfg(not(feature = "tfs-admission"))]
+         let (decode_blocks, prefill_tokens) = self.slots.potential_blocks_and_tokens_at(
+             request.token_seq.as_deref(),
+             &request.prefill_token_deltas(),
+             decay_now,
+         );
++
+         request.decode_blocks = decode_blocks;
+         request.prefill_tokens = prefill_tokens;
+ 
+@@ -257,7 +280,15 @@
+             }
+         };
+ 
++        #[cfg(feature = "tfs-admission")]
++        if tfs_enabled {
++            self.book_tfs_and_respond(request, selection);
++            return;
++        }
++
+         request.respond(Ok(SchedulingResponse {
++            #[cfg(feature = "tfs-admission")]
++            tfs_booking: None,
+             best_worker: selection.worker,
+             effective_overlap_blocks: selection.effective_overlap_blocks,
+             cached_tokens: selection.cached_tokens,
+@@ -292,6 +323,64 @@
+         ) {
+             tracing::warn!("Failed to add request {request_id}: {e}");
+         }
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    fn book_tfs_and_respond(
++        &self,
++        mut request: SchedulingRequest,
++        selection: crate::protocols::WorkerSelectionResult,
++    ) {
++        if request.resp_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
++            return;
++        }
++        let Some(id) = request.maybe_request_id.clone() else {
++            request.try_respond(Err(super::types::KvSchedulerError::TfsBookingFailed(
++                "missing request ID".into(),
++            )));
++            return;
++        };
++        let hint = self.prefill_load_hint_for(
++            request.isl_tokens,
++            selection.cached_tokens,
++            request.track_prefill_tokens,
++        );
++        let result = self.slots.add_request(
++            SequenceRequest {
++                request_id: id.clone(),
++                token_sequence: request.token_seq.take(),
++                track_prefill_tokens: request.track_prefill_tokens,
++                expected_output_tokens: request.expected_output_tokens,
++                prefill_load_hint: hint,
++                worker: selection.worker,
++                lora_name: request.lora_name.clone(),
++            },
++            Instant::now(),
++        );
++        if let Err(error) = result {
++            request.try_respond(Err(super::types::KvSchedulerError::TfsBookingFailed(
++                error.to_string(),
++            )));
++            return;
++        }
++        let slots = self.slots.clone();
++        let cleanup_id = id.clone();
++        let guard = crate::pending_score::BookingGuard::new(move || {
++            if let Err(error) = slots.free(&cleanup_id, Instant::now()) {
++                tracing::error!(request_id=%cleanup_id, %error, "TFS booking guard cleanup failed");
++            }
++        });
++        if let Err(error) = crate::pending_score::bind(&id, selection.worker, request.isl_tokens) {
++            drop(guard);
++            request.try_respond(Err(super::types::KvSchedulerError::TfsBookingFailed(error)));
++            return;
++        }
++        request.try_respond(Ok(SchedulingResponse {
++            best_worker: selection.worker,
++            effective_overlap_blocks: selection.effective_overlap_blocks,
++            cached_tokens: selection.cached_tokens,
++            tfs_booking: Some(guard),
++        }));
+     }
+ 
+     fn prefill_load_hint_for(
+@@ -619,6 +708,8 @@
+     ) {
+         let (tx, rx) = tokio::sync::oneshot::channel();
+         let req = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some(request_id.to_string()),
+             token_seq: None,
+             isl_tokens,
+@@ -1013,6 +1104,8 @@
+ 
+         let (tx, rx) = tokio::sync::oneshot::channel();
+         let req = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some("filter-0".to_string()),
+             token_seq: None,
+             isl_tokens: isl,
+@@ -1154,4 +1247,109 @@
+         let _ = slots.mark_prefill_completed(&"req-2".to_string(), decay_now());
+         let _ = slots.free(&"req-2".to_string(), decay_now());
+     }
++
++    #[cfg(feature = "tfs-admission")]
++    fn tfs_selection() -> WorkerSelectionResult {
++        WorkerSelectionResult {
++            worker: WorkerWithDpRank::new(0, 0),
++            required_blocks: 10,
++            effective_overlap_blocks: 0.,
++            cached_tokens: 0,
++        }
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    #[tokio::test]
++    async fn tfs_receiver_drop_after_successful_send_releases_full_booking() {
++        let (queue, slots) = make_queue(1, 16, 160, None);
++        let (request, rx) = make_request("tfs-guard", 160);
++        queue.book_tfs_and_respond(request, tfs_selection());
++        assert_eq!(
++            slots.active_tokens(Instant::now())[&WorkerWithDpRank::new(0, 0)],
++            160
++        );
++        drop(rx); // A successful send is not proof that the caller received it.
++        slots.assert_completely_drained(Instant::now());
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    #[tokio::test]
++    async fn tfs_duplicate_booking_failure_does_not_free_original() {
++        let (queue, slots) = make_queue(1, 16, 160, None);
++        let (first, rx) = make_request("tfs-duplicate", 160);
++        queue.book_tfs_and_respond(first, tfs_selection());
++        let response = rx.await.unwrap().unwrap();
++        let (duplicate, rx) = make_request("tfs-duplicate", 160);
++        queue.book_tfs_and_respond(duplicate, tfs_selection());
++        assert!(matches!(
++            rx.await.unwrap(),
++            Err(KvSchedulerError::TfsBookingFailed(_))
++        ));
++        assert_eq!(
++            slots.active_tokens(Instant::now())[&WorkerWithDpRank::new(0, 0)],
++            160
++        );
++        drop(response);
++        slots.assert_completely_drained(Instant::now());
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    #[tokio::test]
++    async fn tfs_cancel_before_booking_and_cleanup_transfer() {
++        let (queue, slots) = make_queue(1, 16, 160, None);
++        let (cancelled, rx) = make_request("cancelled", 160);
++        drop(rx);
++        queue.book_tfs_and_respond(cancelled, tfs_selection());
++        slots.assert_completely_drained(Instant::now());
++        let (request, rx) = make_request("transferred", 160);
++        queue.book_tfs_and_respond(request, tfs_selection());
++        let mut response = rx.await.unwrap().unwrap();
++        response.tfs_booking.as_mut().unwrap().disarm();
++        drop(response);
++        assert_eq!(
++            slots.active_tokens(Instant::now())[&WorkerWithDpRank::new(0, 0)],
++            160
++        );
++        slots
++            .free(&"transferred".to_string(), Instant::now())
++            .unwrap();
++        slots.assert_completely_drained(Instant::now());
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    #[tokio::test]
++    async fn tfs_projection_retains_native_totals_and_shared_prefix_delta() {
++        let (_queue, slots) = make_queue(1, 16, 160, None);
++        let worker = WorkerWithDpRank::new(0, 0);
++        slots
++            .add_request(
++                SequenceRequest {
++                    request_id: "existing".into(),
++                    token_sequence: Some(vec![1, 2]),
++                    track_prefill_tokens: true,
++                    expected_output_tokens: None,
++                    prefill_load_hint: Some(PrefillLoadHint {
++                        initial_effective_prefill_tokens: 32,
++                        expected_prefill_duration: None,
++                    }),
++                    worker,
++                    lora_name: None,
++                },
++                Instant::now(),
++            )
++            .unwrap();
++        let now = Instant::now();
++        let deltas = crate::sequences::PrefillTokenDeltas::new(16, Default::default());
++        let mut snapshot = crate::pending_score::ScoreSnapshot::default();
++        let native = slots.potential_blocks_and_tokens_at(Some(&[1, 2, 3]), &deltas, now);
++        let actual =
++            slots.tfs_potential_blocks_and_tokens_at(Some(&[1, 2, 3]), &deltas, now, &mut snapshot);
++        assert_eq!(native, actual);
++        assert_eq!(snapshot.active_prefill[&worker], 32);
++        assert_eq!(snapshot.additional_blocks[&worker], 1);
++        assert_eq!(actual.0[&worker], 3);
++        assert_eq!(actual.1[&worker], 48);
++        assert_eq!(slots.active_tokens(now)[&worker], 32);
++        slots.free(&"existing".into(), now).unwrap();
++    }
+ }
+diff --git a/lib/kv-router/src/scheduling/selector.rs b/lib/kv-router/src/scheduling/selector.rs
+--- a/lib/kv-router/src/scheduling/selector.rs
++++ b/lib/kv-router/src/scheduling/selector.rs
+@@ -162,9 +162,34 @@
+             + self.kv_router_config.host_cache_hit_weight * host_overlap_blocks
+             + self.kv_router_config.disk_cache_hit_weight * disk_overlap_blocks
+             + shared_overlap_blocks;
+-        let adjusted_prefill_blocks = (raw_prefill_blocks - overlap_credit_blocks).max(0.0);
++        let decode_cost_blocks = request.decode_blocks.get(&worker).copied().unwrap_or(0) as f64;
++        #[cfg(feature = "tfs-admission")]
++        let (waiting, own_prefill, own_decode) = request
++            .tfs_score
++            .as_ref()
++            .map(|snapshot| {
++                crate::pending_score::score_credits(
++                    snapshot,
++                    worker,
++                    block_size,
++                    raw_prefill_blocks,
++                    overlap_credit_blocks,
++                    decode_cost_blocks,
++                )
++            })
++            .unwrap_or((0., 0., 0.));
++        #[cfg(not(feature = "tfs-admission"))]
++        let (waiting, own_prefill, own_decode) = (0., 0., 0.);
++        let adjusted_prefill_blocks =
++            (raw_prefill_blocks - overlap_credit_blocks - waiting - own_prefill).max(0.0);
+         let prefill_cost_blocks = weights.prefill_load_scale * adjusted_prefill_blocks;
+-        let decode_cost_blocks = request.decode_blocks.get(&worker).copied().unwrap_or(0) as f64;
++        let decode_cost_blocks = (decode_cost_blocks - waiting - own_decode).max(0.0);
++        #[cfg(feature = "tfs-admission")]
++        if request.tfs_score.is_some() {
++            tracing::debug!(request_id=?request.maybe_request_id, worker_id=worker.worker_id,
++                dp_rank=worker.dp_rank, waiting, own_prefill, own_decode,
++                "TFS_SCORE_CREDITS");
++        }
+         let logit = prefill_cost_blocks + decode_cost_blocks;
+ 
+         if shared_beyond > 0 {
+@@ -531,6 +556,8 @@
+ 
+         let (tx, _rx) = tokio::sync::oneshot::channel();
+         let request = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some("test".into()),
+             token_seq: None,
+             isl_tokens: isl,
+@@ -595,6 +622,8 @@
+ 
+         let (tx, _rx) = tokio::sync::oneshot::channel();
+         let request = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some("test".into()),
+             token_seq: None,
+             isl_tokens: isl,
+@@ -654,6 +683,8 @@
+ 
+         let (tx, _rx) = tokio::sync::oneshot::channel();
+         let request = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some("test".into()),
+             token_seq: None,
+             isl_tokens: isl,
+@@ -703,6 +734,8 @@
+ 
+         let (tx, _rx) = tokio::sync::oneshot::channel();
+         let request = SchedulingRequest {
++            #[cfg(feature = "tfs-admission")]
++            tfs_score: None,
+             maybe_request_id: Some("test".into()),
+             token_seq: None,
+             isl_tokens: isl,
+@@ -729,4 +762,44 @@
+ 
+         assert_eq!(result.worker, worker0);
+     }
++
++    #[cfg(feature = "tfs-admission")]
++    #[test]
++    fn tfs_native_scorer_matches_hand_calculation_and_alpha_one() {
++        let worker = WorkerWithDpRank::new(7, 1);
++        let selector = DefaultWorkerSelector::new(None, "test");
++        let mut request = SchedulingRequest {
++            isl_tokens: 160,
++            track_prefill_tokens: true,
++            ..Default::default()
++        };
++        request.prefill_tokens.insert(worker, 480);
++        request.decode_blocks.insert(worker, 35);
++        request.tier_overlap_blocks.device.insert(worker, 2);
++        let weights = LogitWeights {
++            prefill_load_scale: 2.,
++            overlap_score_credit: 1.,
++            shared_cache_multiplier: 1.,
++        };
++        let native = selector.worker_logit(&request, worker, 16, weights, "test");
++        assert_eq!(native, 91.);
++        for (factor, heavy, expected) in [(0.1, true, 38.8), (0.1, false, 64.), (1., true, 91.)] {
++            let mut snap = crate::pending_score::ScoreSnapshot {
++                factor,
++                heavy,
++                ..Default::default()
++            };
++            snap.waiting.insert(worker, 160);
++            snap.active_prefill.insert(worker, 320);
++            snap.additional_blocks.insert(worker, 8);
++            request.tfs_score = Some(snap);
++            let score = selector.worker_logit(&request, worker, 16, weights, "test");
++            assert!(
++                (score - expected).abs() < 1e-9,
++                "factor={factor} heavy={heavy} score={score}"
++            );
++            assert_eq!(request.prefill_tokens[&worker], 480);
++            assert_eq!(request.decode_blocks[&worker], 35);
++        }
++    }
+ }
+diff --git a/lib/kv-router/src/scheduling/types.rs b/lib/kv-router/src/scheduling/types.rs
+--- a/lib/kv-router/src/scheduling/types.rs
++++ b/lib/kv-router/src/scheduling/types.rs
+@@ -34,6 +34,10 @@
+     #[error("no endpoints available to route work")]
+     NoEndpoints,
+ 
++    #[cfg(feature = "tfs-admission")]
++    #[error("TFS booking failed: {0}")]
++    TfsBookingFailed(String),
++
+     #[error("pinned worker {worker_id} is not in allowed worker set")]
+     PinnedWorkerNotAllowed { worker_id: WorkerId },
+ 
+@@ -46,12 +50,17 @@
+ 
+ #[derive(Debug)]
+ pub struct SchedulingResponse {
++    #[cfg(feature = "tfs-admission")]
++    pub tfs_booking: Option<crate::pending_score::BookingGuard>,
+     pub best_worker: WorkerWithDpRank,
+     pub effective_overlap_blocks: f64,
+     pub cached_tokens: usize,
+ }
+ 
++#[derive(Default)]
+ pub struct SchedulingRequest {
++    #[cfg(feature = "tfs-admission")]
++    pub tfs_score: Option<crate::pending_score::ScoreSnapshot>,
+     // Request identity and payload.
+     pub maybe_request_id: Option<String>,
+     pub token_seq: Option<Vec<SequenceHash>>,
+@@ -195,6 +204,16 @@
+         self.pinned_worker.is_none() && self.allowed_worker_ids.is_some()
+     }
+ 
++    #[cfg(feature = "tfs-admission")]
++    pub(crate) fn try_respond(
++        &mut self,
++        result: Result<SchedulingResponse, KvSchedulerError>,
++    ) -> bool {
++        self.resp_tx
++            .take()
++            .is_some_and(|tx| tx.send(result).is_ok())
++    }
++
+     pub fn respond(&mut self, result: Result<SchedulingResponse, KvSchedulerError>) {
+         let Some(tx) = self.resp_tx.take() else {
+             tracing::error!("respond called multiple times on same request");
+diff --git a/lib/kv-router/src/sequences/multi_worker.rs b/lib/kv-router/src/sequences/multi_worker.rs
+--- a/lib/kv-router/src/sequences/multi_worker.rs
++++ b/lib/kv-router/src/sequences/multi_worker.rs
+@@ -602,6 +602,25 @@
+         result
+     }
+ 
++    #[cfg(feature = "tfs-admission")]
++    pub fn tfs_potential_blocks_and_tokens_at(
++        &self,
++        token_sequence: Option<&[SequenceHash]>,
++        deltas: &PrefillTokenDeltas,
++        decay_now: Instant,
++        snapshot: &mut crate::pending_score::ScoreSnapshot,
++    ) -> (
++        FxHashMap<WorkerWithDpRank, usize>,
++        FxHashMap<WorkerWithDpRank, usize>,
++    ) {
++        self.prompt_registry.tfs_potential_blocks_and_tokens(
++            token_sequence,
++            deltas,
++            decay_now,
++            snapshot,
++        )
++    }
++
+     /// Query all workers for their current number of active blocks.
+     pub fn active_blocks(&self) -> HashMap<WorkerWithDpRank, usize> {
+         self.prompt_registry.active_blocks()
+diff --git a/lib/kv-router/src/sequences/prompt_registry.rs b/lib/kv-router/src/sequences/prompt_registry.rs
+--- a/lib/kv-router/src/sequences/prompt_registry.rs
++++ b/lib/kv-router/src/sequences/prompt_registry.rs
+@@ -103,6 +103,7 @@
+         matched_depth: &FxHashMap<WorkerWithDpRank, usize>,
+         prefill_token_deltas: &PrefillTokenDeltas,
+         decay_now: Instant,
++        #[cfg(feature = "tfs-admission")] mut tfs: Option<&mut crate::pending_score::ScoreSnapshot>,
+     ) -> (
+         FxHashMap<WorkerWithDpRank, usize>,
+         FxHashMap<WorkerWithDpRank, usize>,
+@@ -119,6 +120,11 @@
+             let new_blocks = query_len.saturating_sub(overlap_depth);
+             let active_tokens = load.active_tokens(decay_now);
+             let added_tokens = prefill_token_deltas.tokens_for(worker);
++            #[cfg(feature = "tfs-admission")]
++            if let Some(snapshot) = tfs.as_deref_mut() {
++                snapshot.active_prefill.insert(worker, active_tokens);
++                snapshot.additional_blocks.insert(worker, new_blocks);
++            }
+ 
+             potential_blocks.insert(worker, load.active_blocks + new_blocks);
+             potential_tokens.insert(worker, active_tokens + added_tokens);
+@@ -143,6 +149,30 @@
+             &matched_depth,
+             prefill_token_deltas,
+             decay_now,
++            #[cfg(feature = "tfs-admission")]
++            None,
++        )
++    }
++
++    #[cfg(feature = "tfs-admission")]
++    pub(super) fn tfs_potential_blocks_and_tokens(
++        &self,
++        token_sequence: Option<&[SequenceHash]>,
++        deltas: &PrefillTokenDeltas,
++        decay_now: Instant,
++        snapshot: &mut crate::pending_score::ScoreSnapshot,
++    ) -> (
++        FxHashMap<WorkerWithDpRank, usize>,
++        FxHashMap<WorkerWithDpRank, usize>,
++    ) {
++        let query_len = token_sequence.map_or(0, |query| query.len());
++        let matched_depth = self.membership.compute_overlap_depths(token_sequence);
++        self.project_loads_from_membership(
++            query_len,
++            &matched_depth,
++            deltas,
++            decay_now,
++            Some(snapshot),
+         )
+     }
+ 
+diff --git a/lib/kv-router/src/sequences/request_maps.rs b/lib/kv-router/src/sequences/request_maps.rs
+--- a/lib/kv-router/src/sequences/request_maps.rs
++++ b/lib/kv-router/src/sequences/request_maps.rs
+@@ -60,7 +60,11 @@
+         let worker = self
+             .request_to_worker
+             .remove(request_id)
+-            .map(|(_request_id, worker)| worker);
++            .map(|(_request_id, worker)| {
++                #[cfg(feature = "tfs-admission")]
++                crate::pending_score::finish(request_id, worker);
++                worker
++            });
+         self.request_to_lora.remove(request_id);
+         worker
+     }
+diff --git a/lib/llm/Cargo.toml b/lib/llm/Cargo.toml
+--- a/lib/llm/Cargo.toml
++++ b/lib/llm/Cargo.toml
+@@ -13,6 +13,7 @@
+ 
+ [features]
+ default = ["block-manager"]
++tfs-admission = ["dynamo-kv-router/tfs-admission"]
+ # todo(ops): get this working in CI as a default.
+ # default = ["block-manager", "testing-full"]
+ 
+diff --git a/lib/llm/src/grpc/service/openai.rs b/lib/llm/src/grpc/service/openai.rs
+--- a/lib/llm/src/grpc/service/openai.rs
++++ b/lib/llm/src/grpc/service/openai.rs
+@@ -345,6 +345,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         })
+     }
+diff --git a/lib/llm/src/http/service/openai.rs b/lib/llm/src/http/service/openai.rs
+--- a/lib/llm/src/http/service/openai.rs
++++ b/lib/llm/src/http/service/openai.rs
+@@ -438,6 +438,32 @@
+     };
+     let mut request = Context::with_id(request, request_id);
+     attach_x_request_id(&mut request, &headers);
++    #[cfg(feature = "tfs-admission")]
++    if headers
++        .get(super::tfs_ingress::FORCE_LIGHT_HEADER)
++        .is_some_and(|v| v.as_bytes() == b"1")
++    {
++        request.insert(super::tfs_ingress::FORCE_LIGHT_HEADER, true);
++    }
++    #[cfg(feature = "tfs-admission")]
++    {
++        use super::tfs_ingress::{POLICY_HEADER, RUN_ID_HEADER};
++        if headers.contains_key(POLICY_HEADER) || headers.contains_key(RUN_ID_HEADER) {
++            let policy = headers.get(POLICY_HEADER).and_then(|v| v.to_str().ok());
++            let run = headers.get(RUN_ID_HEADER).and_then(|v| v.to_str().ok());
++            match (policy, run) {
++                (Some(policy), Some(run)) if super::tfs_ingress::enabled() => {
++                    request.insert(POLICY_HEADER, (policy.to_owned(), run.to_owned()));
++                }
++                _ => {
++                    return Err(ErrorMessage::from_http_error(HttpError {
++                        code: 400,
++                        message: "TFS replay requires native ingress and both policy headers".into(),
++                    }));
++                }
++            }
++        }
++    }
+     let context = request.context();
+ 
+     // create the connection handles
+@@ -483,6 +509,11 @@
+     validate_completion_fields_generic(&request)?;
+ 
+     // Detect batch prompts
++    #[cfg(feature = "tfs-admission")]
++    if super::tfs_ingress::enabled() {
++        super::tfs_ingress::validate(&request)
++            .map_err(|e| ErrorMessage::internal_server_error(&e.to_string()))?;
++    }
+     let batch_size = get_prompt_batch_size(&request.inner.prompt);
+     let n = request.inner.n.unwrap_or(1);
+ 
+@@ -503,6 +534,13 @@
+     stream_handle: ConnectionHandle,
+ ) -> Result<Response, ErrorResponse> {
+     let request_id = request.id().to_string();
++    #[cfg(feature = "tfs-admission")]
++    let tfs_arrival = if super::tfs_ingress::enabled() {
++        super::tfs_ingress::validate(&request)
++            .map_err(|e| ErrorMessage::internal_server_error(&e.to_string()))?;
++        Some(super::tfs_ingress::monotonic()
++            .map_err(|e| ErrorMessage::internal_server_error(&e.to_string()))?)
++    } else { None };
+ 
+     // todo - decide on default
+     let streaming = request.inner.stream.unwrap_or(false);
+@@ -538,7 +576,25 @@
+     let annotations = request.annotations();
+ 
+     // issue the generate call on the engine
+-    let stream = engine.generate(request).await.map_err(|e| {
++    #[cfg(feature = "tfs-admission")]
++    let tfs_session = match tfs_arrival {
++        Some(arrival) => {
++            let force_light = request
++                .get::<bool>(super::tfs_ingress::FORCE_LIGHT_HEADER)
++                .is_ok_and(|flag| *flag);
++            let experiment = request.get::<(String, String)>(super::tfs_ingress::POLICY_HEADER).ok();
++            Some(super::tfs_ingress::start(&request_id, &model, arrival, force_light,
++                                          experiment.as_deref())
++                .await.map_err(|e| ErrorMessage::internal_server_error(&e.to_string()))?)
++        }
++        None => None,
++    };
++    let generated = engine.generate(request).await;
++    #[cfg(feature = "tfs-admission")]
++    if generated.is_err() {
++        if let Some(session) = &tfs_session { session.uncertain().await; }
++    }
++    let stream = generated.map_err(|e| {
+         if super::metrics::request_was_rejected(e.as_ref()) {
+             state
+                 .metrics_clone()
+@@ -551,6 +607,11 @@
+ 
+     // capture the context to cancel the stream if the client disconnects
+     let ctx = stream.context();
++    #[cfg(feature = "tfs-admission")]
++    let stream = match tfs_session {
++        Some(session) => super::tfs_ingress::observe(stream, session, ctx.clone()).boxed(),
++        None => stream.boxed(),
++    };
+ 
+     let annotations = annotations.map_or(Vec::new(), |annotations| {
+         annotations
+@@ -2946,6 +3007,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+ 
+@@ -2971,6 +3033,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+         let result = validate_completion_fields_generic(&request);
+@@ -2995,6 +3058,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+         let result = validate_completion_fields_generic(&request);
+@@ -3019,6 +3083,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+         let result = validate_completion_fields_generic(&request);
+@@ -3045,6 +3110,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+         let result = validate_completion_fields_generic(&request);
+@@ -3069,6 +3135,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+         let result = validate_completion_fields_generic(&request);
+@@ -3101,6 +3168,7 @@
+             })
+             .into(),
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+ 
+diff --git a/lib/llm/src/http/service.rs b/lib/llm/src/http/service.rs
+--- a/lib/llm/src/http/service.rs
++++ b/lib/llm/src/http/service.rs
+@@ -20,6 +20,8 @@
+ 
+ mod anthropic;
+ mod openai;
++#[cfg(feature = "tfs-admission")]
++pub(crate) mod tfs_ingress;
+ 
+ pub mod busy_threshold;
+ pub mod disconnect;
+diff --git a/lib/llm/src/kv_router/indexer/mod.rs b/lib/llm/src/kv_router/indexer/mod.rs
+--- a/lib/llm/src/kv_router/indexer/mod.rs
++++ b/lib/llm/src/kv_router/indexer/mod.rs
+@@ -58,7 +58,17 @@
+         block_size: u32,
+         model_name: Option<&str>,
+     ) -> Result<Self> {
+-        if kv_router_config.overlap_score_credit == 0.0 {
++        let tfs = {
++            #[cfg(feature = "tfs-admission")]
++            {
++                dynamo_kv_router::pending_score::enabled()
++            }
++            #[cfg(not(feature = "tfs-admission"))]
++            {
++                false
++            }
++        };
++        if kv_router_config.overlap_score_credit == 0.0 && !tfs {
+             return Ok(Self::None);
+         }
+ 
+diff --git a/lib/llm/src/kv_router/push_router.rs b/lib/llm/src/kv_router/push_router.rs
+--- a/lib/llm/src/kv_router/push_router.rs
++++ b/lib/llm/src/kv_router/push_router.rs
+@@ -44,6 +44,10 @@
+ 
+ /// Result of worker selection containing instance ID, dp_rank, and overlap amount.
+ struct WorkerSelection {
++    #[cfg(feature = "tfs-admission")]
++    tfs_booking: Option<dynamo_kv_router::pending_score::BookingGuard>,
++    #[cfg(feature = "tfs-admission")]
++    tier_annotations: Option<Vec<String>>,
+     instance_id: u64,
+     dp_rank: u32,
+     overlap_amount: u32,
+@@ -347,6 +351,10 @@
+             }
+ 
+             return Ok(WorkerSelection {
++                #[cfg(feature = "tfs-admission")]
++                tfs_booking: selection.tfs_booking,
++                #[cfg(feature = "tfs-admission")]
++                tier_annotations: selection.tier_annotations,
+                 instance_id: best_worker.worker_id,
+                 dp_rank: best_worker.dp_rank,
+                 overlap_amount,
+@@ -382,6 +390,10 @@
+             let overlap_amount = selection.cache_hit.rounded_overlap_blocks();
+ 
+             return Ok(WorkerSelection {
++                #[cfg(feature = "tfs-admission")]
++                tfs_booking: selection.tfs_booking,
++                #[cfg(feature = "tfs-admission")]
++                tier_annotations: selection.tier_annotations,
+                 instance_id: best_worker.worker_id,
+                 dp_rank: best_worker.dp_rank,
+                 overlap_amount,
+@@ -390,6 +402,12 @@
+                 scheduler_tracked: true,
+             });
+         }
++
++        #[cfg(feature = "tfs-admission")]
++        anyhow::ensure!(
++            is_query_only || !super::tier_admission::enabled(),
++            "TFS requires a resolved DP rank for pinned requests"
++        );
+ 
+         // Fallback: pinned worker hint was present but dp_rank could not be
+         // resolved (or this is a query-only request that skipped the scheduler
+@@ -454,6 +472,10 @@
+         }
+ 
+         Ok(WorkerSelection {
++            #[cfg(feature = "tfs-admission")]
++            tfs_booking: None,
++            #[cfg(feature = "tfs-admission")]
++            tier_annotations: None,
+             instance_id: pinned_worker_id,
+             dp_rank: effective_dp_rank,
+             overlap_amount: overlap_blocks,
+@@ -491,6 +513,12 @@
+         &self,
+         mut request: SingleIn<PreprocessedRequest>,
+     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
++        #[cfg(feature = "tfs-admission")]
++        if super::tier_admission::enabled() {
++            anyhow::ensure!(!request.annotations.iter().any(|a|
++                a.starts_with("storage_hint_v1:") || a.starts_with("edf_priority_v1:")),
++                "caller supplied reserved TFS annotations");
++        }
+         // Extract context ID for request tracking
+         let context_id = request.context().id().to_string();
+ 
+@@ -530,6 +558,10 @@
+             .instrument(tracing::info_span!("kv_router.select_worker"))
+             .await?;
+         let WorkerSelection {
++            #[cfg(feature = "tfs-admission")]
++            mut tfs_booking,
++            #[cfg(feature = "tfs-admission")]
++            tier_annotations,
+             instance_id,
+             dp_rank,
+             overlap_amount,
+@@ -639,6 +671,10 @@
+ 
+         let (mut backend_input, context) = request.into_parts();
+         backend_input.routing_mut().dp_rank = Some(dp_rank);
++        #[cfg(feature = "tfs-admission")]
++        if let Some(annotations) = tier_annotations {
++            backend_input.annotations.extend(annotations);
++        }
+         let updated_request = context.map(|_| backend_input);
+ 
+         // Record prefill start right before pushing to backend (OnceLock: first call wins).
+@@ -681,6 +717,12 @@
+             dispatched: false,
+         };
+ 
++        // RequestGuard now owns native cleanup. No await occurs during transfer.
++        #[cfg(feature = "tfs-admission")]
++        if let Some(transfer) = tfs_booking.as_mut() {
++            transfer.disarm();
++        }
++
+         let mut response_stream = self
+             .inner
+             .direct(updated_request, instance_id)
+diff --git a/lib/llm/src/kv_router.rs b/lib/llm/src/kv_router.rs
+--- a/lib/llm/src/kv_router.rs
++++ b/lib/llm/src/kv_router.rs
+@@ -87,6 +87,9 @@
+ // for worker-local kvindexer query
+ pub const WORKER_KV_INDEXER_BUFFER_SIZE: usize = 1024; // store 1024 most recent events in worker buffer
+ 
++#[cfg(feature = "tfs-admission")]
++mod tier_admission;
++
+ #[derive(Debug, Clone, Copy, Default)]
+ pub(crate) struct WorkerCacheHitEstimate {
+     pub effective_overlap_blocks: f64,
+@@ -105,8 +108,12 @@
+     cached_tokens: HashMap<WorkerWithDpRank, usize>,
+ }
+ 
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug)]
+ pub(crate) struct BestMatchDetails {
++    #[cfg(feature = "tfs-admission")]
++    pub tfs_booking: Option<dynamo_kv_router::pending_score::BookingGuard>,
++    #[cfg(feature = "tfs-admission")]
++    pub tier_annotations: Option<Vec<String>>,
+     pub worker: WorkerWithDpRank,
+     pub cache_hit: WorkerCacheHitEstimate,
+ }
+@@ -324,6 +331,31 @@
+     ) -> Result<Self> {
+         let kv_router_config = kv_router_config.unwrap_or_default();
+         kv_router_config.validate()?;
++        #[cfg(feature = "tfs-admission")]
++        if dynamo_kv_router::pending_score::validate_config().map_err(anyhow::Error::msg)? {
++            anyhow::ensure!(
++                kv_router_config.use_kv_events,
++                "TFS tier profiles require real KV events"
++            );
++            anyhow::ensure!(
++                shared_cache.is_none(),
++                "TFS12 profiles require Disk/External events; standalone SharedKvCache queries are not profiled"
++            );
++            tier_admission::validate_endpoint()?;
++            dynamo_kv_router::pending_score::initialize();
++        }
++        #[cfg(not(feature = "tfs-admission"))]
++        anyhow::ensure!(
++            [
++                "DYN_TIER_PROFILE_URL",
++                "DYN_TIER_PROFILE_TOKEN",
++                "DYN_WAITING_SCORE_FACTOR",
++                "DYN_WAITING_SCORE_READY"
++            ]
++            .iter()
++            .all(|key| std::env::var_os(key).is_none()),
++            "this Dynamo build does not include tfs-admission"
++        );
+         let component = endpoint.component();
+         let cancellation_token = component.drt().primary_token();
+         let min_initial_workers = min_initial_workers_from_env()?;
+@@ -553,6 +585,18 @@
+ 
+         let tier_overlap_blocks = tier_overlap_blocks_from_tiered_matches(&tiered_matches);
+         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
++        #[cfg(feature = "tfs-admission")]
++        let tier_profile = if update_states && tier_admission::enabled() {
++            Some(
++                tier_admission::resolve(
++                    context_id.expect("validated request ID"),
++                    tier_admission::snapshot(&tier_overlap_blocks, self.block_size, isl_tokens),
++                )
++                .await?,
++            )
++        } else {
++            None
++        };
+         let find_matches_elapsed = start.elapsed();
+ 
+         // Capture shared cache info for metrics before moving into schedule().
+@@ -618,6 +662,12 @@
+         );
+ 
+         Ok(BestMatchDetails {
++            #[cfg(feature = "tfs-admission")]
++            tfs_booking: response.tfs_booking,
++            #[cfg(feature = "tfs-admission")]
++            tier_annotations: tier_profile
++                .as_ref()
++                .map(|profile| profile.annotations.clone()),
+             worker: response.best_worker,
+             cache_hit: WorkerCacheHitEstimate {
+                 effective_overlap_blocks: response.effective_overlap_blocks,
+@@ -641,6 +691,11 @@
+         expected_output_tokens: Option<u32>,
+         allowed_worker_ids: Option<HashSet<WorkerId>>,
+     ) -> anyhow::Result<(WorkerWithDpRank, u32)> {
++        #[cfg(feature = "tfs-admission")]
++        anyhow::ensure!(
++            !update_states || !tier_admission::enabled(),
++            "TFS tracked routing requires the metadata-aware push router"
++        );
+         let result = self
+             .find_best_match_details(
+                 context_id,
+diff --git a/lib/llm/src/preprocessor.rs b/lib/llm/src/preprocessor.rs
+--- a/lib/llm/src/preprocessor.rs
++++ b/lib/llm/src/preprocessor.rs
+@@ -2599,6 +2599,8 @@
+ 
+         let mut common_request = builder.build()?;
+ 
++        request.merge_kv_transfer_params(&mut common_request.extra_args)?;
++
+         // Attach the timing tracker to the request so downstream components can record metrics
+         common_request.tracker = tracker;
+ 
+diff --git a/lib/llm/src/protocols/openai/completions/delta.rs b/lib/llm/src/protocols/openai/completions/delta.rs
+--- a/lib/llm/src/protocols/openai/completions/delta.rs
++++ b/lib/llm/src/protocols/openai/completions/delta.rs
+@@ -397,6 +397,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         }
+     }
+@@ -447,6 +448,7 @@
+             ),
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         }
+     }
+diff --git a/lib/llm/src/protocols/openai/completions.rs b/lib/llm/src/protocols/openai/completions.rs
+--- a/lib/llm/src/protocols/openai/completions.rs
++++ b/lib/llm/src/protocols/openai/completions.rs
+@@ -40,6 +40,11 @@
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub metadata: Option<serde_json::Value>,
+ 
++    /// Per-request KV connector options forwarded to the backend.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[schema(value_type = Object)]
++    pub kv_transfer_params: Option<serde_json::Map<String, serde_json::Value>>,
++
+     /// When true, logprob token fields are returned as "token_id:<id>"
+     /// instead of the decoded text.
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -57,6 +62,26 @@
+     pub inner: dynamo_protocols::types::CreateCompletionResponse,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub nvext: Option<serde_json::Value>,
++}
++
++impl NvCreateCompletionRequest {
++    /// Keep multimodal backend arguments while adding connector options.
++    pub(crate) fn merge_kv_transfer_params(
++        &self,
++        extra_args: &mut Option<serde_json::Value>,
++    ) -> anyhow::Result<()> {
++        if let Some(params) = &self.kv_transfer_params {
++            let extra = extra_args.get_or_insert_with(|| serde_json::json!({}));
++            let object = extra
++                .as_object_mut()
++                .ok_or_else(|| anyhow::anyhow!("backend extra_args must be an object"))?;
++            object.insert(
++                "kv_transfer_params".into(),
++                serde_json::Value::Object(params.clone()),
++            );
++        }
++        Ok(())
++    }
+ }
+ 
+ impl ContentProvider for dynamo_protocols::types::Choice {
+@@ -434,6 +459,17 @@
+         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
+         validate::validate_model(&self.inner.model)?;
+ 
++        if let Some(value) = self
++            .kv_transfer_params
++            .as_ref()
++            .and_then(|params| params.get("enable_phase2_dump"))
++        {
++            anyhow::ensure!(
++                value.is_boolean(),
++                "kv_transfer_params.enable_phase2_dump must be a boolean"
++            );
++        }
++
+         // Validate prompt and prompt_embeds together (checks presence, format, and content)
+         validate::validate_prompt_or_embeds(
+             Some(&self.inner.prompt),
+@@ -482,6 +518,67 @@
+     use serde_json::json;
+ 
+     #[test]
++    fn test_kv_transfer_params_roundtrip_and_backend_merge() {
++        for flag in [true, false] {
++            let request: NvCreateCompletionRequest = serde_json::from_value(json!({
++                "model": "minimax", "prompt": "hello", "stream": true,
++                "kv_transfer_params": {"enable_phase2_dump": flag, "connector_option": 7}
++            })).unwrap();
++            ValidateRequest::validate(&request).unwrap();
++            assert!(request.unsupported_fields.is_empty());
++            let wire = serde_json::to_value(&request).unwrap();
++            assert_eq!(wire["kv_transfer_params"]["enable_phase2_dump"], flag);
++            let mut extra = Some(json!({"mm_hashes": ["image-hash"]}));
++            request.merge_kv_transfer_params(&mut extra).unwrap();
++            let extra = extra.unwrap();
++            assert_eq!(extra["mm_hashes"], json!(["image-hash"]));
++            assert_eq!(extra["kv_transfer_params"], wire["kv_transfer_params"]);
++        }
++    }
++
++    #[test]
++    fn test_kv_transfer_params_missing_keeps_backend_defaults() {
++        let request: NvCreateCompletionRequest = serde_json::from_value(json!({
++            "model": "minimax", "prompt": "hello"
++        })).unwrap();
++        let mut extra = None;
++        request.merge_kv_transfer_params(&mut extra).unwrap();
++        assert!(extra.is_none());
++        assert!(serde_json::to_value(request).unwrap().get("kv_transfer_params").is_none());
++    }
++
++    #[test]
++    fn test_kv_transfer_params_reject_non_boolean_dump_flag() {
++        for flag in [json!("false"), json!(0), json!(null), json!([])] {
++            let request: NvCreateCompletionRequest = serde_json::from_value(json!({
++                "model": "minimax", "prompt": "hello",
++                "kv_transfer_params": {"enable_phase2_dump": flag}
++            })).unwrap();
++            assert!(ValidateRequest::validate(&request).is_err());
++        }
++        for params in [json!(false), json!("false"), json!([])] {
++            assert!(serde_json::from_value::<NvCreateCompletionRequest>(json!({
++                "model": "minimax", "prompt": "hello", "kv_transfer_params": params
++            })).is_err());
++        }
++    }
++
++    #[test]
++    fn test_kv_transfer_params_survive_batch_clone() {
++        let request: NvCreateCompletionRequest = serde_json::from_value(json!({
++            "model": "minimax", "prompt": ["first", "second"],
++            "kv_transfer_params": {"enable_phase2_dump": false}
++        })).unwrap();
++        for index in 0..2 {
++            let mut single = request.clone();
++            single.inner.prompt = extract_single_prompt(&request.inner.prompt, index);
++            let mut extra = None;
++            single.merge_kv_transfer_params(&mut extra).unwrap();
++            assert_eq!(extra.unwrap()["kv_transfer_params"]["enable_phase2_dump"], false);
++        }
++    }
++
++    #[test]
+     fn test_skip_special_tokens_none() {
+         let json_str = json!({
+             "model": "test-model",
+diff --git a/lib/llm/tests/openai_completions.rs b/lib/llm/tests/openai_completions.rs
+--- a/lib/llm/tests/openai_completions.rs
++++ b/lib/llm/tests/openai_completions.rs
+@@ -30,6 +30,7 @@
+             nvext: None,
+             metadata: None,
+             return_tokens_as_token_ids: None,
++            kv_transfer_params: None,
+             unsupported_fields: Default::default(),
+         };
+ 
+diff --git a/lib/llm/tests/test_streaming_usage.rs b/lib/llm/tests/test_streaming_usage.rs
+--- a/lib/llm/tests/test_streaming_usage.rs
++++ b/lib/llm/tests/test_streaming_usage.rs
+@@ -503,6 +503,7 @@
+         nvext: None,
+         metadata: None,
+         return_tokens_as_token_ids: None,
++        kv_transfer_params: None,
+         unsupported_fields: Default::default(),
+     }
+ }
+diff --git a/lib/mocker/src/replay/offline/components/router.rs b/lib/mocker/src/replay/offline/components/router.rs
+--- a/lib/mocker/src/replay/offline/components/router.rs
++++ b/lib/mocker/src/replay/offline/components/router.rs
+@@ -175,6 +175,7 @@
+             allowed_worker_ids: None,
+             shared_cache_hits: None,
+             resp_tx: None,
++            ..Default::default()
+         }
+     }
+ }

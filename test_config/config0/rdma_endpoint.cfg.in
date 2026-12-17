@@ -1,0 +1,3 @@
+oob_transport = rasocket
+dpu_config[0] = 0, [<LOCAL_0>, <SERVER>, <PORT>]
+dpu_config[1] = 0, [<LOCAL_1>, <SERVER>, <PORT>]
